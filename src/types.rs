@@ -286,6 +286,15 @@ pub struct DisplaySize {
     pub height: u32,
 }
 
+/// 显示密度。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DisplayDensity {
+    /// 横向密度。
+    pub x: u32,
+    /// 纵向密度。
+    pub y: u32,
+}
+
 /// 显示旋转方向。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[repr(u8)]

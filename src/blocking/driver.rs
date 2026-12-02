@@ -7,11 +7,11 @@
 use super::{Element, UiWindow, XPathElement, block_on};
 use crate::{
     AbilityInfo, AgentProfile, AgentSource, AppIdentifier, BuiltinNetworkScenario, CommandOutput,
-    CursorDirection, DeviceDescriptor, DeviceInfo, DeviceSelector, DisplayRotation, DisplaySize,
-    DriverConfig, ForwardEntry, Gesture, HdcConfig, InputTextMode, KeyCode, KeyPressMode,
-    MatchPattern, MouseButton, NetworkScenario, NetworkScenarioInfo, OpenUrlMode, Point, Position,
-    Result, ScreenState, ScreenshotMethod, Selector, SwipeArea, SwipeDirection, UiEvent,
-    UiEventType, UiNode, ViewMode, WindowFilter,
+    CursorDirection, DeviceDescriptor, DeviceInfo, DeviceSelector, DisplayDensity, DisplayRotation,
+    DisplaySize, DriverConfig, ForwardEntry, Gesture, HdcConfig, InputTextMode, KeyCode,
+    KeyPressMode, MatchPattern, MouseButton, NetworkScenario, NetworkScenarioInfo, OpenUrlMode,
+    Point, Position, Result, ScreenState, ScreenshotMethod, Selector, SwipeArea, SwipeDirection,
+    UiEvent, UiEventType, UiNode, ViewMode, WindowFilter,
 };
 use serde_json::Value;
 use std::net::IpAddr;
@@ -167,6 +167,13 @@ impl HmDriver {
         block_on(self.inner.display_size_for(display_id))?
     }
 
+    /// 获取当前显示密度。
+    ///
+    /// 参数、返回值和设备要求见 [`crate::HmDriver::display_density`]。
+    pub fn display_density(&self) -> Result<DisplayDensity> {
+        block_on(self.inner.display_density())?
+    }
+
     /// 获取当前显示旋转角度。
     ///
     /// 参数、返回值和设备要求见 [`crate::HmDriver::display_rotation`]。
@@ -179,6 +186,13 @@ impl HmDriver {
     /// 参数、返回值和设备要求见 [`crate::HmDriver::set_display_rotation`]。
     pub fn set_display_rotation(&self, rotation: DisplayRotation) -> Result<()> {
         block_on(self.inner.set_display_rotation(rotation))?
+    }
+
+    /// 启用或禁用设备自动旋转。
+    ///
+    /// 参数、返回值和设备要求见 [`crate::HmDriver::set_display_rotation_enabled`]。
+    pub fn set_display_rotation_enabled(&self, enabled: bool) -> Result<()> {
+        block_on(self.inner.set_display_rotation_enabled(enabled))?
     }
 
     /// 收集完整的设备信息（型号、系统版本、CPU ABI、WLAN IP、显示尺寸与旋转角度等）。
@@ -195,11 +209,32 @@ impl HmDriver {
         block_on(self.inner.screen_on())?
     }
 
+    /// 设置临时熄屏时间。
+    ///
+    /// 参数、返回值和设备要求见 [`crate::HmDriver::set_sleep_time`]。
+    pub fn set_sleep_time(&self, sleep_time: Duration) -> Result<()> {
+        block_on(self.inner.set_sleep_time(sleep_time))?
+    }
+
+    /// 恢复系统设置中的熄屏时间。
+    ///
+    /// 参数、返回值和设备要求见 [`crate::HmDriver::restore_sleep_time`]。
+    pub fn restore_sleep_time(&self) -> Result<()> {
+        block_on(self.inner.restore_sleep_time())?
+    }
+
     /// 熄灭屏幕。仅在屏幕当前为亮屏状态时发送电源键。
     ///
     /// 参数、返回值和设备要求见 [`crate::HmDriver::screen_off`]。
     pub fn screen_off(&self) -> Result<()> {
         block_on(self.inner.screen_off())?
+    }
+
+    /// 通过系统电源命令挂起显示。
+    ///
+    /// 参数、返回值和设备要求见 [`crate::HmDriver::suspend_display`]。
+    pub fn suspend_display(&self) -> Result<()> {
+        block_on(self.inner.suspend_display())?
     }
 
     /// 无条件发送一次电源键，用于显式切换屏幕电源状态。
@@ -214,6 +249,13 @@ impl HmDriver {
     /// 参数、返回值和设备要求见 [`crate::HmDriver::screen_state`]。
     pub fn screen_state(&self) -> Result<ScreenState> {
         block_on(self.inner.screen_state())?
+    }
+
+    /// 判断当前屏幕是否锁定。
+    ///
+    /// 参数、返回值和设备要求见 [`crate::HmDriver::is_display_locked`]。
+    pub fn is_display_locked(&self) -> Result<bool> {
+        block_on(self.inner.is_display_locked())?
     }
 
     /// 获取 WLAN 接口的非回环 IPv4/IPv6 地址。
