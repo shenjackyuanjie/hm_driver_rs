@@ -14,6 +14,9 @@ pub struct BlockingDeviceLogger {
 
 impl BlockingDeviceLogger {
     /// 设置抓取过滤条件。
+    ///
+    /// regex 为 false 时设备端使用 `grep -F` 字面量匹配，为 true 时使用 `grep -E`；
+    /// 方言、忽略大小写与前导连字符模式的细节见 [crate::DeviceLogger::set_filter_string]。
     pub fn set_filter_string(
         &self,
         filter: impl Into<String>,
@@ -67,6 +70,9 @@ impl BlockingDeviceLogger {
     }
 
     /// 检查日志中关键字的实际匹配次数是否等于 expected_times。
+    ///
+    /// 检查会先停止抓取并在同一状态锁内打开日志文件，之后读取该快照，语义见
+    /// [crate::DeviceLogger::check_log]。
     pub fn check_log(&self, keyword: &str, regex: bool, expected_times: usize) -> Result<bool> {
         block_on(self.inner.check_log(keyword, regex, expected_times))?
     }

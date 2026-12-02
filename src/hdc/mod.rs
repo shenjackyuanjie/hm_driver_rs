@@ -14,7 +14,6 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
-#[cfg(not(test))]
 use tokio::process::Child;
 use tokio::process::Command;
 use tokio::time::timeout;
@@ -109,6 +108,8 @@ struct HdcRunnerInner {
     #[cfg(test)]
     handler: Option<Arc<TestHandler>>,
     #[cfg(test)]
+    async_handler: Option<Arc<AsyncTestHandler>>,
+    #[cfg(test)]
     process_handler: Option<Arc<TestProcessHandler>>,
 }
 
@@ -116,131 +117,366 @@ struct HdcRunnerInner {
 type TestHandler = dyn Fn(&[std::ffi::OsString]) -> Result<CommandOutput> + Send + Sync;
 
 #[cfg(test)]
+type AsyncTestHandler = dyn Fn(
+        Vec<OsString>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<CommandOutput>> + Send>>
+    + Send
+    + Sync;
+
+#[cfg(test)]
 type TestProcessHandler = dyn Fn(&[OsString]) -> Result<MockProcessSpec> + Send + Sync;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProcessSignal {
+    Term,
+    Kill,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MockTerminateBehavior {
+    ExitOnTerm,
+    TimeoutOnTerm,
+    FailTerm,
+    FailTermAndForceKill,
+}
 
 #[cfg(test)]
 pub(crate) struct MockProcessSpec {
     pub(crate) early_exit: bool,
     pub(crate) exit_code: i32,
+    pub(crate) behavior: MockTerminateBehavior,
     pub(crate) terminated: Arc<std::sync::atomic::AtomicBool>,
     pub(crate) terminations: Arc<std::sync::atomic::AtomicUsize>,
+    pub(crate) kills: Arc<std::sync::atomic::AtomicUsize>,
+    pub(crate) signals: Arc<std::sync::Mutex<Vec<ProcessSignal>>>,
+    pub(crate) waits: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+pub(crate) trait LongProcessBackend: Send {
+    fn try_wait(&mut self) -> std::io::Result<Option<i32>>;
+    fn signal(&mut self, signal: ProcessSignal) -> std::io::Result<()>;
+    fn force_kill(&mut self) -> std::io::Result<()>;
+    fn wait(
+        &mut self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<i32>> + Send + '_>>;
+    /// 进程组内是否仍有存活成员；不支持进程组语义的平台返回 false。
+    fn group_alive(&mut self) -> std::io::Result<bool>;
 }
 
 pub(crate) struct LongHdcProcess {
-    #[cfg(not(test))]
-    inner: TokioLongProcess,
-    #[cfg(test)]
-    inner: MockLongProcess,
-}
-
-#[cfg(not(test))]
-struct TokioLongProcess {
-    child: Child,
-    pid: u32,
-}
-
-#[cfg(test)]
-struct MockLongProcess {
-    early_exit: bool,
-    exit_code: i32,
-    terminated: Arc<std::sync::atomic::AtomicBool>,
-    terminations: Arc<std::sync::atomic::AtomicUsize>,
+    inner: Box<dyn LongProcessBackend>,
+    killed: bool,
 }
 
 impl LongHdcProcess {
     pub(crate) fn try_wait(&mut self) -> std::io::Result<Option<i32>> {
-        #[cfg(test)]
-        {
-            if self.inner.early_exit
-                || self
-                    .inner
-                    .terminated
-                    .load(std::sync::atomic::Ordering::Acquire)
-            {
-                Ok(Some(self.inner.exit_code))
-            } else {
-                Ok(None)
-            }
+        let status = self.inner.try_wait()?;
+        if status.is_some() {
+            self.killed = true;
         }
-        #[cfg(not(test))]
-        {
-            self.inner
-                .child
-                .try_wait()
-                .map(|status| status.map(|status| status.code().unwrap_or(-1)))
+        Ok(status)
+    }
+
+    pub(crate) async fn terminate(&mut self) -> std::io::Result<()> {
+        self.terminate_with_timeout(Duration::from_secs(10)).await
+    }
+
+    pub(crate) async fn terminate_with_timeout(
+        &mut self,
+        timeout_limit: Duration,
+    ) -> std::io::Result<()> {
+        if self.killed {
+            return Ok(());
+        }
+        // 组长已退出但进程组仍有成员时不能直接返回成功，需要继续清理。
+        if self.inner.try_wait()?.is_some() && !self.inner.group_alive()? {
+            self.killed = true;
+            return Ok(());
+        }
+        if let Err(error) = self.inner.signal(ProcessSignal::Term) {
+            return self.fallback_after_error(error);
+        }
+        match self.wait_group_gone(timeout_limit).await {
+            Ok(true) => {
+                self.killed = true;
+                return Ok(());
+            }
+            Ok(false) => {}
+            Err(error) => return self.fallback_after_error(error),
+        }
+        if let Err(error) = self.inner.signal(ProcessSignal::Kill) {
+            return self.fallback_after_error(error);
+        }
+        match self.wait_group_gone(timeout_limit).await {
+            Ok(true) => {
+                self.killed = true;
+                Ok(())
+            }
+            Ok(false) => match self.inner.force_kill() {
+                Ok(()) => {
+                    self.killed = true;
+                    Ok(())
+                }
+                Err(error) => Err(std::io::Error::new(
+                    error.kind(),
+                    format!("终止进程超时且直接强制终止失败：{error}"),
+                )),
+            },
+            Err(error) => self.fallback_after_error(error),
         }
     }
 
-    pub(crate) fn terminate(&mut self) -> std::io::Result<()> {
-        #[cfg(test)]
-        {
-            self.inner
-                .terminated
-                .store(true, std::sync::atomic::Ordering::Release);
-            self.inner
-                .terminations
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            Ok(())
+    /// 等待组长退出；组长退出后继续等待进程组消失，直到超时。
+    ///
+    /// 返回 true 表示组长已退出且进程组不再有存活成员，false 表示等待超时。
+    async fn wait_group_gone(&mut self, timeout_limit: Duration) -> std::io::Result<bool> {
+        let deadline = tokio::time::Instant::now() + timeout_limit;
+        match timeout(timeout_limit, self.inner.wait()).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => return Err(error),
+            Err(_) => return Ok(false),
         }
-        #[cfg(not(test))]
-        {
-            if self.inner.child.try_wait()?.is_some() {
-                return Ok(());
+        while self.inner.group_alive()? {
+            if tokio::time::Instant::now() >= deadline {
+                return Ok(false);
             }
-            let pid = self.inner.pid;
-            #[cfg(windows)]
-            {
-                let status = std::process::Command::new("taskkill")
-                    .args(["/PID", &pid.to_string(), "/T", "/F"])
-                    .status()?;
-                if !status.success() {
-                    self.inner.child.start_kill()?;
-                }
+            tokio::time::sleep(GROUP_POLL_INTERVAL).await;
+        }
+        Ok(true)
+    }
+
+    fn fallback_after_error(&mut self, original: std::io::Error) -> std::io::Result<()> {
+        match self.inner.force_kill() {
+            Ok(()) => {
+                self.killed = true;
+                Ok(())
             }
-            #[cfg(unix)]
-            {
-                let status = std::process::Command::new("kill")
-                    .arg("-TERM")
-                    .arg("--")
-                    .arg(format!("-{pid}"))
-                    .status()?;
-                if !status.success() {
-                    self.inner.child.start_kill()?;
-                }
+            Err(_) => Err(original),
+        }
+    }
+
+    pub(crate) fn kill_now(&mut self) -> std::io::Result<()> {
+        if self.killed {
+            return Ok(());
+        }
+        match self.inner.signal(ProcessSignal::Kill) {
+            Ok(()) => {
+                self.killed = true;
+                Ok(())
             }
-            #[cfg(not(any(windows, unix)))]
-            {
-                self.inner.child.start_kill()?;
+            Err(_) => {
+                self.inner.force_kill()?;
+                self.killed = true;
+                Ok(())
             }
-            Ok(())
         }
     }
 
     #[cfg(test)]
     pub(crate) fn mock(spec: MockProcessSpec) -> Self {
         Self {
-            inner: MockLongProcess {
+            inner: Box::new(MockLongProcess {
                 early_exit: spec.early_exit,
                 exit_code: spec.exit_code,
+                behavior: spec.behavior,
                 terminated: spec.terminated,
                 terminations: spec.terminations,
-            },
+                kills: spec.kills,
+                signals: spec.signals,
+                waits: spec.waits,
+            }),
+            killed: false,
         }
     }
 }
 
-#[cfg(not(test))]
-impl Drop for TokioLongProcess {
+impl Drop for LongHdcProcess {
     fn drop(&mut self) {
-        let _ = self.child.start_kill();
+        if !self.killed {
+            let _ = self.kill_now();
+        }
     }
 }
 
+// Windows 的 test 构建只使用 Mock 后端，真实进程组测试仅在 unix 下存在。
+#[cfg_attr(all(test, not(unix)), allow(dead_code))]
+struct TokioLongProcess {
+    child: Child,
+    pid: u32,
+}
+
+impl LongProcessBackend for TokioLongProcess {
+    fn try_wait(&mut self) -> std::io::Result<Option<i32>> {
+        self.child
+            .try_wait()
+            .map(|status| status.map(|status| status.code().unwrap_or(-1)))
+    }
+
+    fn signal(&mut self, signal: ProcessSignal) -> std::io::Result<()> {
+        if self.child.try_wait()?.is_some() {
+            return Ok(());
+        }
+        let pid = self.pid;
+        #[cfg(windows)]
+        {
+            let _ = signal;
+            let status = std::process::Command::new("taskkill")
+                .args(["/PID", &pid.to_string(), "/T", "/F"])
+                .status()?;
+            if status.success() {
+                Ok(())
+            } else {
+                Err(std::io::Error::other("taskkill 进程树失败"))
+            }
+        }
+        #[cfg(unix)]
+        {
+            let signal_name = match signal {
+                ProcessSignal::Term => "TERM",
+                ProcessSignal::Kill => "KILL",
+            };
+            let status = std::process::Command::new("kill")
+                .arg(format!("-{signal_name}"))
+                .arg("--")
+                .arg(format!("-{pid}"))
+                .status()?;
+            if status.success() {
+                Ok(())
+            } else {
+                Err(std::io::Error::other(format!(
+                    "向进程组发送 {signal_name} 失败"
+                )))
+            }
+        }
+        #[cfg(not(any(windows, unix)))]
+        {
+            let _ = signal;
+            self.child.start_kill()
+        }
+    }
+
+    fn force_kill(&mut self) -> std::io::Result<()> {
+        self.child.start_kill()
+    }
+
+    fn wait(
+        &mut self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<i32>> + Send + '_>>
+    {
+        Box::pin(async move {
+            let status = self.child.wait().await?;
+            Ok(status.code().unwrap_or(-1))
+        })
+    }
+
+    fn group_alive(&mut self) -> std::io::Result<bool> {
+        #[cfg(unix)]
+        {
+            Ok(process_group_alive(self.pid))
+        }
+        #[cfg(not(unix))]
+        {
+            // Windows 使用 taskkill /T /F 结束整棵进程树，无需单独检查组。
+            Ok(false)
+        }
+    }
+}
+
+/// 判断指定进程组是否仍有存活成员。
+#[cfg(unix)]
+fn process_group_alive(pid: u32) -> bool {
+    std::process::Command::new("kill")
+        .arg("-0")
+        .arg("--")
+        .arg(format!("-{pid}"))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
+}
+
 #[cfg(test)]
-impl Drop for MockLongProcess {
-    fn drop(&mut self) {
+struct MockLongProcess {
+    early_exit: bool,
+    exit_code: i32,
+    behavior: MockTerminateBehavior,
+    terminated: Arc<std::sync::atomic::AtomicBool>,
+    terminations: Arc<std::sync::atomic::AtomicUsize>,
+    kills: Arc<std::sync::atomic::AtomicUsize>,
+    signals: Arc<std::sync::Mutex<Vec<ProcessSignal>>>,
+    waits: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[cfg(test)]
+impl LongProcessBackend for MockLongProcess {
+    fn try_wait(&mut self) -> std::io::Result<Option<i32>> {
+        if self.early_exit || self.terminated.load(std::sync::atomic::Ordering::Acquire) {
+            Ok(Some(self.exit_code))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn signal(&mut self, signal: ProcessSignal) -> std::io::Result<()> {
+        self.signals.lock().unwrap().push(match signal {
+            ProcessSignal::Term => ProcessSignal::Term,
+            ProcessSignal::Kill => ProcessSignal::Kill,
+        });
+        match signal {
+            ProcessSignal::Term => {
+                self.terminations
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                match self.behavior {
+                    MockTerminateBehavior::FailTerm
+                    | MockTerminateBehavior::FailTermAndForceKill => {
+                        Err(std::io::Error::other("mock TERM failed"))
+                    }
+                    MockTerminateBehavior::ExitOnTerm => {
+                        self.terminated
+                            .store(true, std::sync::atomic::Ordering::Release);
+                        Ok(())
+                    }
+                    MockTerminateBehavior::TimeoutOnTerm => Ok(()),
+                }
+            }
+            ProcessSignal::Kill => {
+                self.kills
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.terminated
+                    .store(true, std::sync::atomic::Ordering::Release);
+                Ok(())
+            }
+        }
+    }
+
+    fn force_kill(&mut self) -> std::io::Result<()> {
+        if self.behavior == MockTerminateBehavior::FailTermAndForceKill {
+            return Err(std::io::Error::other("mock force kill failed"));
+        }
+        self.kills
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.terminated
             .store(true, std::sync::atomic::Ordering::Release);
+        Ok(())
+    }
+
+    fn wait(
+        &mut self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<i32>> + Send + '_>>
+    {
+        self.waits
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if self.terminated.load(std::sync::atomic::Ordering::Acquire) {
+            Box::pin(async { Ok(self.exit_code) })
+        } else {
+            Box::pin(std::future::pending())
+        }
+    }
+
+    fn group_alive(&mut self) -> std::io::Result<bool> {
+        Ok(!self.early_exit && !self.terminated.load(std::sync::atomic::Ordering::Acquire))
     }
 }
 
@@ -259,6 +495,27 @@ impl HdcRunner {
         runner
     }
 
+    /// 使用异步测试处理器，可让某条命令挂起后再被调用方取消。
+    #[cfg(test)]
+    pub(crate) fn with_test_async_handler(
+        handler: impl Fn(
+            Vec<OsString>,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<CommandOutput>> + Send>,
+        > + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        let mut runner = Self::new(
+            HdcConfig::default()
+                .with_path(std::env::current_exe().expect("测试程序路径"))
+                .with_server("127.0.0.1", 8710),
+        )
+        .expect("测试 HDC runner");
+        Arc::get_mut(&mut runner.inner).unwrap().async_handler = Some(Arc::new(handler));
+        runner
+    }
+
     pub fn new(config: HdcConfig) -> Result<Self> {
         let executable = parse::resolve_hdc_path(config.path.as_deref())?;
         let server = match config.server.clone() {
@@ -274,6 +531,8 @@ impl HdcRunner {
                 #[cfg(test)]
                 handler: None,
                 #[cfg(test)]
+                async_handler: None,
+                #[cfg(test)]
                 process_handler: None,
             }),
         })
@@ -288,6 +547,8 @@ impl HdcRunner {
                 config: self.inner.config.clone(),
                 #[cfg(test)]
                 handler: self.inner.handler.clone(),
+                #[cfg(test)]
+                async_handler: self.inner.async_handler.clone(),
                 #[cfg(test)]
                 process_handler: self.inner.process_handler.clone(),
             }),
@@ -340,6 +601,7 @@ impl HdcRunner {
         {
             let mut command = Command::new(&self.inner.executable);
             command.kill_on_drop(true);
+            command.stdin(Stdio::null());
             command.stdout(Stdio::null()).stderr(Stdio::null());
             if let Some((host, port)) = &self.inner.server {
                 command.arg("-s").arg(format!("{host}:{port}"));
@@ -347,17 +609,22 @@ impl HdcRunner {
             if let Some(serial) = &self.inner.serial {
                 command.arg("-t").arg(serial.expose_secret());
             }
-            command.args(arguments);
+            command.args(&arguments);
             #[cfg(unix)]
             {
                 use std::os::unix::process::CommandExt as _;
                 command.as_std_mut().process_group(0);
             }
-            debug!(target: "hm_driver_rs::hdc", command = ?command, "启动长期 HDC 进程");
+            debug!(
+                target: "hm_driver_rs::hdc",
+                command = %describe_command(&self.inner.executable, &arguments, self.inner.serial.as_ref()),
+                "启动长期 HDC 进程"
+            );
             let child = command.spawn().map_err(DriverError::HdcSpawn)?;
             let pid = child.id().expect("已启动进程必须有 PID");
             Ok(LongHdcProcess {
-                inner: TokioLongProcess { child, pid },
+                inner: Box::new(TokioLongProcess { child, pid }),
+                killed: false,
             })
         }
     }
@@ -380,14 +647,58 @@ impl HdcRunner {
         I: IntoIterator<Item = S>,
         S: AsRef<std::ffi::OsStr>,
     {
-        #[cfg(test)]
-        let arguments: Vec<std::ffi::OsString> = arguments
+        self.run_with_policy(arguments, duration, data_prefix, true)
+            .await
+    }
+
+    /// 执行查询类命令：只按退出码判定成败，不把输出中的失败文本当作命令失败。
+    async fn run_query<I, S>(&self, arguments: I, duration: Duration) -> Result<CommandOutput>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<std::ffi::OsStr>,
+    {
+        self.run_with_policy(arguments, duration, None, false).await
+    }
+
+    async fn run_with_policy<I, S>(
+        &self,
+        arguments: I,
+        duration: Duration,
+        data_prefix: Option<&str>,
+        detect_markers: bool,
+    ) -> Result<CommandOutput>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<std::ffi::OsStr>,
+    {
+        let arguments: Vec<OsString> = arguments
             .into_iter()
             .map(|argument| argument.as_ref().to_owned())
             .collect();
         #[cfg(test)]
+        if let Some(handler) = &self.inner.async_handler {
+            let output = handler(arguments).await?;
+            let status = output.status;
+            return classify_output(
+                output,
+                data_prefix,
+                detect_markers,
+                status == 0,
+                Some(status),
+            );
+        }
+        #[cfg(test)]
         if let Some(handler) = &self.inner.handler {
-            return handler(&arguments);
+            return handler(&arguments).and_then(|output| {
+                let status = output.status;
+                classify_output(
+                    output,
+                    data_prefix,
+                    detect_markers,
+                    status == 0,
+                    Some(status),
+                )
+            });
         }
         let mut command = Command::new(&self.inner.executable);
         command.kill_on_drop(true);
@@ -398,8 +709,12 @@ impl HdcRunner {
         if let Some(serial) = &self.inner.serial {
             command.arg("-t").arg(serial.expose_secret());
         }
-        command.args(arguments);
-        debug!(target: "hm_driver_rs::hdc", command = ?command, "执行 HDC 命令");
+        command.args(&arguments);
+        debug!(
+            target: "hm_driver_rs::hdc",
+            command = %describe_command(&self.inner.executable, &arguments, self.inner.serial.as_ref()),
+            "执行 HDC 命令"
+        );
         let child = command.spawn().map_err(DriverError::HdcSpawn)?;
         let result = match timeout(duration, child.wait_with_output()).await {
             Ok(Ok(output)) => output,
@@ -409,21 +724,18 @@ impl HdcRunner {
                 return Err(DriverError::HdcTimeout { timeout: duration });
             }
         };
-        let stdout = self.redact(String::from_utf8_lossy(&result.stdout).into_owned());
-        let stderr = self.redact(String::from_utf8_lossy(&result.stderr).into_owned());
-        let failed_marker = contains_stdout_failure_marker(&stdout, data_prefix)
-            || contains_failure_marker(&stderr);
-        if !result.status.success() || failed_marker {
-            return Err(DriverError::HdcCommand {
-                code: result.status.code(),
-                message: command_failure_message(&stdout, &stderr),
-            });
-        }
-        Ok(CommandOutput {
-            stdout,
-            stderr,
+        let output = CommandOutput {
+            stdout: self.redact(String::from_utf8_lossy(&result.stdout).into_owned()),
+            stderr: self.redact(String::from_utf8_lossy(&result.stderr).into_owned()),
             status: result.status.code().unwrap_or_default(),
-        })
+        };
+        classify_output(
+            output,
+            data_prefix,
+            detect_markers,
+            result.status.success(),
+            result.status.code(),
+        )
     }
 
     fn redact(&self, value: String) -> String {
@@ -433,6 +745,65 @@ impl HdcRunner {
         }
     }
 }
+
+/// 按执行策略判定命令结果。
+///
+/// detect_markers 为 true 时，stdout（除已知数据前缀外）与 stderr 中的失败标记同样视为失败；
+/// 查询类命令只尊重退出码，避免把回显内容中的 failed to install、app not found 等文本当作失败。
+fn classify_output(
+    output: CommandOutput,
+    data_prefix: Option<&str>,
+    detect_markers: bool,
+    success: bool,
+    code: Option<i32>,
+) -> Result<CommandOutput> {
+    let failed_marker = detect_markers
+        && (contains_stdout_failure_marker(&output.stdout, data_prefix)
+            || contains_failure_marker(&output.stderr));
+    if !success || failed_marker {
+        return Err(DriverError::HdcCommand {
+            code,
+            message: command_failure_message(&output.stdout, &output.stderr),
+        });
+    }
+    Ok(output)
+}
+
+/// 生成可写入日志的命令行描述：设备序列号与 -t 后的参数一律脱敏。
+///
+/// 复用 DeviceSerial 的脱敏思路：命令行参数里出现序列号原文时替换为占位符，
+/// 同时掩盖以 -t / --target 传入的目标标识，不依赖序列号是否已绑定。
+fn describe_command(
+    executable: &std::path::Path,
+    arguments: &[OsString],
+    serial: Option<&DeviceSerial>,
+) -> String {
+    let mut parts = vec![executable.display().to_string()];
+    let mut redact_next = false;
+    for argument in arguments {
+        if redact_next {
+            parts.push("<redacted>".into());
+            redact_next = false;
+            continue;
+        }
+        let text = argument.to_string_lossy().into_owned();
+        if text == "-t" || text == "--target" {
+            parts.push(text);
+            redact_next = true;
+            continue;
+        }
+        // 参数内部出现序列号原文时同样脱敏，例如透传给设备 shell 的命令文本。
+        let text = match serial {
+            Some(serial) => text.replace(serial.expose_secret(), "<redacted>"),
+            None => text,
+        };
+        parts.push(text);
+    }
+    parts.join(" ")
+}
+
+/// 组长退出后轮询进程组是否消失的间隔。
+const GROUP_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 const MAX_ERROR_OUTPUT_CHARS: usize = 4_096;
 
@@ -488,6 +859,34 @@ mod tests {
     }
 
     #[test]
+    fn command_log_never_contains_device_serial() {
+        let serial = DeviceSerial::new("SERIAL-9F2C");
+        let arguments: Vec<OsString> = [
+            "-s",
+            "127.0.0.1:8710",
+            "-t",
+            "SERIAL-9F2C",
+            "shell",
+            "echo SERIAL-9F2C",
+        ]
+        .into_iter()
+        .map(OsString::from)
+        .collect();
+        let text = describe_command(std::path::Path::new("hdc"), &arguments, Some(&serial));
+        assert!(!text.contains("SERIAL-9F2C"), "{text}");
+        assert!(text.contains("-t <redacted>"), "{text}");
+        assert!(text.contains("shell"), "{text}");
+
+        let unbound: Vec<OsString> = ["-t", "UNBOUND", "shell", "param get x"]
+            .into_iter()
+            .map(OsString::from)
+            .collect();
+        let text = describe_command(std::path::Path::new("hdc"), &unbound, None);
+        assert!(text.contains("-t <redacted>"), "{text}");
+        assert!(!text.contains("UNBOUND"), "{text}");
+    }
+
+    #[test]
     fn framed_text_does_not_treat_clipboard_content_as_command_errors() {
         let output = "Pasteboard text: first line\nError: copied log\n[Fail] copied log\n";
         assert!(contains_stdout_failure_marker(output, None));
@@ -511,5 +910,205 @@ mod tests {
         let message = command_failure_message(&"x".repeat(5_000), "");
         assert!(message.ends_with("...[truncated]"));
         assert!(message.chars().count() < 4_200);
+    }
+
+    /// 等待指定进程组消失，用于真实子进程测试。
+    #[cfg(unix)]
+    async fn wait_for_group_gone(pid: u32, limit: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + limit;
+        while process_group_alive(pid) {
+            if tokio::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(GROUP_POLL_INTERVAL).await;
+        }
+        true
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn real_process_group_is_terminated_after_leader_exits() {
+        use std::os::unix::process::CommandExt as _;
+        let mut command = tokio::process::Command::new("sh");
+        // 组长与后代都忽略 TERM：只有对进程组升级到 KILL 才能清理。
+        command
+            .arg("-c")
+            .arg("trap '' TERM; (trap '' TERM; sleep 30) & exit 0");
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        command.as_std_mut().process_group(0);
+        let child = command.spawn().expect("启动测试进程组");
+        let pid = child.id().expect("测试进程必须有 PID");
+        let mut process = LongHdcProcess {
+            inner: Box::new(TokioLongProcess { child, pid }),
+            killed: false,
+        };
+
+        let exited = tokio::time::timeout(Duration::from_secs(5), async {
+            while process
+                .inner
+                .try_wait()
+                .expect("查询测试组长状态")
+                .is_none()
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(exited.is_ok(), "测试组长应在时限内退出");
+        assert!(process_group_alive(pid), "忽略 TERM 的后代应仍留在进程组中");
+
+        process
+            .terminate_with_timeout(Duration::from_millis(200))
+            .await
+            .unwrap();
+        assert!(
+            wait_for_group_gone(pid, Duration::from_secs(5)).await,
+            "终止后进程组应完全消失"
+        );
+        assert!(process.killed);
+    }
+
+    #[tokio::test]
+    async fn long_process_escalates_term_to_kill_after_timeout() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex as StdMutex};
+
+        let terminated = Arc::new(AtomicBool::new(false));
+        let terminations = Arc::new(AtomicUsize::new(0));
+        let kills = Arc::new(AtomicUsize::new(0));
+        let signals = Arc::new(StdMutex::new(Vec::new()));
+        let waits = Arc::new(AtomicUsize::new(0));
+        let mut process = LongHdcProcess::mock(MockProcessSpec {
+            early_exit: false,
+            exit_code: 0,
+            behavior: MockTerminateBehavior::TimeoutOnTerm,
+            terminated: terminated.clone(),
+            terminations: terminations.clone(),
+            kills: kills.clone(),
+            signals: signals.clone(),
+            waits: waits.clone(),
+        });
+
+        process
+            .terminate_with_timeout(Duration::from_millis(5))
+            .await
+            .unwrap();
+        assert_eq!(
+            *signals.lock().unwrap(),
+            vec![ProcessSignal::Term, ProcessSignal::Kill]
+        );
+        assert_eq!(terminations.load(Ordering::Relaxed), 1);
+        assert_eq!(kills.load(Ordering::Relaxed), 1);
+        assert_eq!(waits.load(Ordering::Relaxed), 2);
+        drop(process);
+        assert_eq!(kills.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn long_process_term_failure_falls_back_to_force_kill() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex as StdMutex};
+
+        let terminated = Arc::new(AtomicBool::new(false));
+        let terminations = Arc::new(AtomicUsize::new(0));
+        let kills = Arc::new(AtomicUsize::new(0));
+        let signals = Arc::new(StdMutex::new(Vec::new()));
+        let waits = Arc::new(AtomicUsize::new(0));
+        let mut process = LongHdcProcess::mock(MockProcessSpec {
+            early_exit: false,
+            exit_code: 0,
+            behavior: MockTerminateBehavior::FailTerm,
+            terminated: terminated.clone(),
+            terminations: terminations.clone(),
+            kills: kills.clone(),
+            signals: signals.clone(),
+            waits: waits.clone(),
+        });
+
+        process
+            .terminate_with_timeout(Duration::from_millis(5))
+            .await
+            .unwrap();
+        assert_eq!(*signals.lock().unwrap(), vec![ProcessSignal::Term]);
+        assert_eq!(terminations.load(Ordering::Relaxed), 1);
+        assert_eq!(kills.load(Ordering::Relaxed), 1);
+        assert_eq!(waits.load(Ordering::Relaxed), 0);
+        assert!(terminated.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn cancelled_termination_is_followed_by_immediate_kill_on_drop() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex as StdMutex};
+
+        let terminated = Arc::new(AtomicBool::new(false));
+        let terminations = Arc::new(AtomicUsize::new(0));
+        let kills = Arc::new(AtomicUsize::new(0));
+        let signals = Arc::new(StdMutex::new(Vec::new()));
+        let waits = Arc::new(AtomicUsize::new(0));
+        let mut process = LongHdcProcess::mock(MockProcessSpec {
+            early_exit: false,
+            exit_code: 0,
+            behavior: MockTerminateBehavior::TimeoutOnTerm,
+            terminated: terminated.clone(),
+            terminations: terminations.clone(),
+            kills: kills.clone(),
+            signals: signals.clone(),
+            waits: waits.clone(),
+        });
+
+        {
+            let termination = process.terminate_with_timeout(Duration::from_secs(60));
+            tokio::pin!(termination);
+            tokio::select! {
+                _ = &mut termination => panic!("mock TERM 不应完成"),
+                _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+            }
+            assert_eq!(*signals.lock().unwrap(), vec![ProcessSignal::Term]);
+        }
+        drop(process);
+        assert_eq!(
+            *signals.lock().unwrap(),
+            vec![ProcessSignal::Term, ProcessSignal::Kill]
+        );
+        assert_eq!(kills.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn long_process_drop_and_kill_now_issue_one_kill() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex as StdMutex};
+
+        let terminated = Arc::new(AtomicBool::new(false));
+        let terminations = Arc::new(AtomicUsize::new(0));
+        let kills = Arc::new(AtomicUsize::new(0));
+        let signals = Arc::new(StdMutex::new(Vec::new()));
+        let waits = Arc::new(AtomicUsize::new(0));
+        let make_spec = || MockProcessSpec {
+            early_exit: false,
+            exit_code: 0,
+            behavior: MockTerminateBehavior::ExitOnTerm,
+            terminated: terminated.clone(),
+            terminations: terminations.clone(),
+            kills: kills.clone(),
+            signals: signals.clone(),
+            waits: waits.clone(),
+        };
+
+        let mut process = LongHdcProcess::mock(make_spec());
+        process.kill_now().unwrap();
+        drop(process);
+        assert_eq!(kills.load(Ordering::Relaxed), 1);
+        assert_eq!(*signals.lock().unwrap(), vec![ProcessSignal::Kill]);
+
+        drop(LongHdcProcess::mock(make_spec()));
+        assert_eq!(kills.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            *signals.lock().unwrap(),
+            vec![ProcessSignal::Kill, ProcessSignal::Kill]
+        );
     }
 }

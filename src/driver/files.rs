@@ -13,21 +13,25 @@ use std::path::Path;
 use tempfile::tempdir;
 use tracing::{debug, trace};
 
-fn is_explicit_missing_file(output: &str) -> bool {
+/// 诊断信息中表示目标路径不存在的后缀；只匹配诊断原因，不扫描回显路径中的词。
+const MISSING_PATH_SUFFIXES: [&str; 4] = [
+    ": No such file or directory",
+    ": no such file or directory",
+    ": 不存在",
+    ": 没有那个文件或目录",
+];
+
+fn is_explicit_missing_file_error(output: &str) -> bool {
     output.lines().any(|line| {
         let line = line.trim();
-        let lower = line.to_ascii_lowercase();
-        let english_missing = lower.contains("no such file")
-            && (lower.starts_with("ls:")
-                || lower.starts_with("error:")
-                || lower.starts_with("stderr:")
-                || lower.starts_with("stdout:")
-                || lower.starts_with("no such file"));
-        english_missing
-            || line == "不存在"
-            || line == "没有那个文件或目录"
-            || ((line.starts_with("ls:") || line.starts_with("error:"))
-                && (line.contains("不存在") || line.contains("没有那个文件或目录")))
+        let line = line
+            .strip_prefix("stderr:")
+            .or_else(|| line.strip_prefix("stdout:"))
+            .unwrap_or(line)
+            .trim();
+        MISSING_PATH_SUFFIXES
+            .iter()
+            .any(|suffix| line.ends_with(suffix))
     })
 }
 
@@ -58,20 +62,29 @@ impl HmDriver {
 
     /// 判断设备端路径是否存在。
     ///
-    /// 空路径返回 `false`；路径作为单个引用参数传给设备 `ls`。只有明确 `No such file`
-    /// 或“不存在”输出返回 `false`，权限、离线和其他命令错误原样返回。
+    /// 空路径返回 `false`；路径以单个引用参数传给设备 `ls -d --`，以连字符开头的路径
+    /// 不会被解释为选项，也不会列出目录内容。命令成功时通常返回 `true`；若 stdout 为空且
+    /// stderr 明确表示不存在（诊断行以 `: No such file or directory` 或 `: 不存在` 等后缀
+    /// 结尾），也返回 `false`。只有 [`DriverError::HdcCommand`] 错误文本明确表示不存在时
+    /// 返回 `false`，权限、离线和回显路径中的同名单词不会触发该判定，其他命令错误原样返回。
     pub async fn has_file(&self, path: &str) -> Result<bool> {
         let path = path.trim();
         if path.is_empty() {
             return Ok(false);
         }
-        let command = format!("ls {}", shell_quote(path));
+        let command = format!("ls -d -- {}", shell_quote(path));
         match self.inner.hdc.shell(command).await {
             Ok(output) => {
-                let combined = format!("{}\n{}", output.stdout, output.stderr);
-                Ok(!is_explicit_missing_file(&combined))
+                if output.stdout.trim().is_empty() && is_explicit_missing_file_error(&output.stderr)
+                {
+                    Ok(false)
+                } else {
+                    Ok(true)
+                }
             }
-            Err(DriverError::HdcCommand { message, .. }) if is_explicit_missing_file(&message) => {
+            Err(DriverError::HdcCommand { message, .. })
+                if is_explicit_missing_file_error(&message) =>
+            {
                 Ok(false)
             }
             Err(error) => Err(error),

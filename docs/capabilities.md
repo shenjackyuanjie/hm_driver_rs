@@ -8,11 +8,18 @@
   显示尺寸和旋转方向；
 - `display_size()`、API Level 18 以上可用的 `display_size_for(display_id)`、
   `display_rotation()`、`set_display_rotation()`；
+- API Level 9 以上可用的 `display_density()` 和 `set_display_rotation_enabled()`；
 - `screen_on()`、`screen_off()`、`toggle_screen_power()`、`screen_state()` 和
   `unlock()`；
+- `set_sleep_time()` 先亮屏再按毫秒设置临时熄屏时间，`restore_sleep_time()` 恢复系统
+  设置；`suspend_display()` 直接挂起显示；`is_display_locked()` 优先读取
+  `ScreenlockService.screenLocked`，字段缺失时回退到电源状态；
 - `press_key_code()` 使用完整的 `KeyCode` 按键枚举，`press_key(u32)` 用于未类型化的
   平台扩展码（接受 `0..=3200`）；
 - `press_key_combination()` 支持两个或三个按键，另有 `go_back()` 和 `go_home()`；
+- `KeyPressMode` 支持普通、长按和双击；`press_key_with_mode()` /
+  `press_key_code_with_mode()` 在长按和双击时使用设备端 `uinput`；
+- `move_cursor()` 按方向移动当前焦点光标，支持 Left/Right/Up/Down/Begin/End，零次不操作；
 - 绝对坐标和归一化坐标的点击、双击、长按，以及可指定持续时间的长按；
 - 直线滑动、拖拽、抛滑、按方向滑动和 `wait_for_idle()`；
 - `Gesture`/`GesturePath` 自定义多指轨迹，最多十根手指。采样间隔支持 10–100 毫秒，
@@ -22,9 +29,30 @@
 - 鼠标左/中/右键点击、双击、长按、滚轮、移动和拖拽，点击与滚轮支持最多两个组合键；
 - 触控笔点击、双击、带压力长按、滑动和自定义轨迹；
 - 触控板多指四向滑动及终点停留，手表表冠正反向旋转；
-- `hide_keyboard()` 隐藏软键盘，`clear_text_on_current_cursor()` 清空当前焦点输入框。
+- `hide_keyboard()` 隐藏软键盘，`clear_text_on_current_cursor()` 清空当前焦点输入框；
+- `InputTextMode` 支持粘贴/追加选项，`input_text_at_with_mode()` 和
+  `Element::input_text_with_mode()` 在指定模式时要求 API Level 20 及以上；
+- `input_text_on_current_cursor()` 直接输入当前焦点，要求 API Level 20 及以上，文本会
+  作为单个引用参数传给设备 shell。
 
 `hide_keyboard()` 使用设备端 `testhelper`；工具缺失时返回 `DriverError::Unsupported`。
+
+```rust,no_run
+use hm_driver_rs::{CursorDirection, HmDriver, InputTextMode, KeyPressMode, Point, Result};
+
+async fn input_modes(driver: &HmDriver) -> Result<()> {
+    driver.press_key_with_mode(7, KeyPressMode::Long).await?;
+    driver.move_cursor(CursorDirection::Left, 2).await?;
+    driver.input_text_on_current_cursor("焦点文本").await?;
+    driver
+        .input_text_at_with_mode(
+            Point::new(1, 1),
+            "追加文本",
+            Some(InputTextMode::default().addition(true)),
+        )
+        .await
+}
+```
 
 `Position::normalized(x, y)` 的两个值都必须位于 `0.0..=1.0`，会按当前显示区域换算
 到有效像素范围 `[0, width - 1]` 和 `[0, height - 1]`。方向滑动支持全屏、绝对坐标区域
@@ -60,9 +88,10 @@ async fn gestures(driver: &hm_driver_rs::HmDriver) -> Result<()> {
 }
 ```
 
-## 系统辅助能力（Hypium 26.0.0.500）
+## 系统辅助能力（Hypium 26.0.1.105 基线）
 
-以下接口均提供异步和 `blocking` 门面，通过原生 Rust 调用设备端工具：
+官方包内 `CHANGELOG.txt` 的最新条目仍为 `26.0.0.500`，没有独立的 `26.0.1.105`
+条目；以下按当前实现记录。接口均提供异步和 `blocking` 门面，通过原生 Rust 调用设备端工具：
 
 | 能力 | 接口 | 官方标注的设备要求 |
 | --- | --- | --- |
@@ -92,6 +121,12 @@ Level，未知 API Level 时按工具能力探测。其余系统/工具版本要
   通过 ID 显式 `stop_network_scenario()`、`delete_network_scenario()` 分别管理停止与删除。
   `close()` 清理会话资源；系统设置恢复和网络模拟停止由调用方安排。切换场景前先停止
   原场景，网络配置操作由调用方串行执行。
+- 托管接口 `start_network_simulation_by_id()` / `start_network_simulation()` 会先停止
+  上一个托管场景；`stop_network_simulation()` 停止当前场景，并在自定义场景停止后删除
+  配置。启动命令发出前先把本地状态记为待确认：调用被取消、超时或输出无法识别时保留
+  该状态，后续停止或新的托管启动仍会尝试停止并按需删除；准备阶段（API Level、工具
+  探测、启用模拟）失败或设备明确拒绝启动命令时回到空闲状态。托管会话期间不建议与
+  显式场景 API 混用，以免本地状态与设备状态不一致。
 
 ```rust,no_run
 use hm_driver_rs::{HmDriver, NetworkScenario, Result, ViewMode};
@@ -118,19 +153,47 @@ async fn system_helpers(driver: &HmDriver) -> Result<()> {
 ## 应用管理
 
 - `install_app()` / `uninstall_app()`：通过 HDC 安装和卸载应用；
+- `install_app_with_options()` 将选项作为独立 HDC 参数，顺序为 install、options、package；
 - `start_app()`：指定 bundle 和可选 Ability；不指定 Ability 时自动选择 main Ability；
+- `start_app_with_params()` 在每个参数外加设备 shell 引用，不经过主机 shell；
 - `stop_app()`、`clear_app()`；
 - `app_info()`：返回 `bm dump` 的原始 JSON；
+- `has_app()` 复用 `bm dump -n` 的查询路径，只按退出码判定成败，输出中的
+  `failed to install`、`app not found` 等文本不会提前失败；仅明确不存在/未安装时
+  返回 `false`，权限、离线、JSON 和其他错误透传；
 - `app_abilities()`、`main_ability_info()`、`main_ability()`：解析所有模块的 Ability，
   兼容根级和外层结果对象，并保留每项原始 JSON；
 - `current_app()`：读取当前前台应用及 Ability；
 - `open_url()`：使用系统浏览器或系统默认路由打开 URL。
 
 `AppIdentifier` 和 Ability 名称会在进入设备命令前校验，避免把非法标识符拼入命令。
+存在性查询依赖设备端输出格式和语言；无法识别的成功输出不会猜测为“不存在”。
+
+```rust,no_run
+use hm_driver_rs::{AppIdentifier, HmDriver, Result};
+use std::path::Path;
+
+async fn app_parameters(driver: &HmDriver) -> Result<()> {
+    let bundle = AppIdentifier::new("com.example.app")?;
+    driver
+        .start_app_with_params(&bundle, Some("EntryAbility"), &["--demo".into()])
+        .await?;
+    driver
+        .install_app_with_options(Path::new("app.hap"), &["-r".into()])
+        .await?;
+    let _installed = driver.has_app(&bundle).await?;
+    let _exists = driver.has_file("/data/local/tmp/demo.txt").await?;
+    Ok(())
+}
+```
 
 ## 文件、截图和 HDC forward
 
 - `push_file()` / `pull_file()`：设备与主机之间传输文件；
+- `has_file()` 对去除首尾空白后的路径执行 `ls -d -- <path>`，前导连字符不会被
+  当作选项；空路径返回 `false`，仅诊断行以 `: No such file or directory` 或
+  `: 不存在` 等不存在原因后缀结尾时返回 `false`，权限错误和回显路径中的同名单词
+  不会触发该判定，其他错误透传；
 - `raw_shell()`：执行设备端 shell 并返回 `stdout`、`stderr` 和退出状态；
 - `screenshot()` / `screenshot_to()`：自动截图，优先使用 `snapshot_display`，失败时
   回退到 UITest `screenCap`；
@@ -197,6 +260,36 @@ XPath 查询先抓取 UI 树，再在主机端构造 XML 并执行。
 `XPathElement::exists()` 检查快照是否含有效 bounds，设备当前存在性使用
 `HmDriver::xpath_exists()`；页面变化后重新查询可取得当前属性和坐标。
 
+## DeviceLogger
+
+`HmDriver::device_logger()` 返回共享任务状态的日志服务，支持设置过滤条件、开始前
+setup 命令和停止后 restore 命令：
+
+```rust,no_run
+use hm_driver_rs::{HmDriver, Result};
+
+async fn capture_log(driver: &HmDriver) -> Result<()> {
+    let logger = driver.device_logger();
+    logger.start_log("device.log").await?;
+    // 在此执行需要收集日志的设备操作。
+    logger.stop_log().await?;
+    Ok(())
+}
+```
+
+`start_log()` 会停止旧任务、执行 setup、清理旧 hilog 并启动长期 HDC 子进程。
+`stop_log()` 负责终止进程、拉取日志、删除远端临时文件并执行 restore；`close()` 也会
+停止日志任务。日志状态由 Driver 持有，释放 logger 句柄不会中断抓取，也不会丢失设备
+临时路径与待执行的 restore；关闭开始后新的 `start_log()` 返回
+`DriverError::DriverClosed`，进行中的启动会让关闭流程等待其结束。
+`check_log()` 按“每行最多一次、实际次数精确等于 expected_times”判断；检查会先停止
+抓取并在同一状态锁内打开日志文件，之后读取该快照，其他句柄重新启动抓取不会让本次
+检查读到新文件。
+
+过滤条件中 `regex = false` 时设备端使用 `grep -F` 按字面量匹配（`a.b` 不匹配
+`acb`），`regex = true` 时使用 `grep -E`；`ignore_case` 以 `-i` 叠加，模式一律位于
+`--` 之后。
+
 ## Toast、UI 事件和窗口
 
 - `start_listen_toast()` / `get_latest_toast()`：监听并读取下一条 Toast；
@@ -213,8 +306,8 @@ XPath 查询先抓取 UI 树，再在主机端构造 XML 并执行。
 
 ## 待补功能
 
-焦点输入、输入模式、多屏操作、图像识别、录屏、OCR、Inspector、调度和持久化等
-待补功能逐项列在 [Hypium 对齐记录](hypium-alignment.md#待补功能设备与显示)。
+本轮暂缓自定义光标图片导出、完整多屏、图像识别/OCR、Hooks/DFX；其他待补功能
+逐项列在 [Hypium 对齐记录](hypium-alignment.md#待补功能设备与显示)。
 
 其他平台扩展：
 

@@ -32,6 +32,7 @@ cargo test --doc --all-features
 cargo test --doc --no-default-features
 cargo clippy --all-targets --all-features -- -D warnings
 cargo fmt --all -- --check
+cargo package --list
 ```
 
 最低 Rust 版本为 `1.88`，使用 `cargo +1.88.0 test --all-features` 验证；仅异步和外部
@@ -44,6 +45,8 @@ Agent 接入可用 `cargo +1.88.0 test --no-default-features` 验证。
 
 系统辅助能力的单元测试以模拟 HDC 验证命令参数、shell 引号、工具缺失、异常回显、
 低 API Level、自定义网络场景启动失败后的清理，以及字体临时文件清理；不修改真机。
+本轮还使用模拟 HDC/RPC 覆盖启动/安装参数顺序、存在性查询、显示与电源接口、托管
+网络会话，以及 DeviceLogger 的进程、拉取、restore 和清理路径。
 可单独执行 `cargo test --all-features driver::system::tests`。
 
 仓库还提供一个默认忽略的真机冒烟测试。它固定验证 ARM64、UITest Agent `v1.2.5`，
@@ -67,5 +70,12 @@ HM_DRIVER_SMOKE=1 HM_DRIVER_DEVICE=<设备序列号> \
 ```
 
 真机测试会改变屏幕和前台界面。测试代码不会输出或持久化设备序列号。
+
+## 1.2.0 验证边界
+
+主机侧验证包括单元测试、模拟 HDC/RPC、文档测试、feature 组合、Clippy、格式检查、
+Cargo 打包清单和五个 Agent 的字节/哈希核验。本轮新增能力均未完成真机验证；
+`v1.2.5` 仍为 `official_reference_only`，其连接、部署、forward、RPC 与 UI 操作必须
+留待设备验证。
 
 完整验证记录见 [Hypium 对齐记录](hypium-alignment.md#验证记录)。

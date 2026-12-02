@@ -37,7 +37,7 @@ use serde_json::{Value, json};
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, Weak};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::Mutex;
 use tracing::{debug, info, trace, warn};
@@ -186,7 +186,7 @@ impl HmDriverBuilder {
                     api_level: probe.api_level,
                 }),
                 network_session: Mutex::new(system::ManagedNetworkState::Idle),
-                logger: StdMutex::new(Weak::new()),
+                logger: Arc::new(logger::LoggerShared::default()),
                 cleaner: StdMutex::new(Vec::new()),
                 generation: AtomicU64::new(1),
                 ui_event_listening: AtomicBool::new(false),
@@ -233,7 +233,7 @@ pub(crate) struct HmDriverInner {
     config: DriverConfig,
     state: Mutex<SessionState>,
     network_session: Mutex<system::ManagedNetworkState>,
-    logger: StdMutex<Weak<Mutex<logger::LoggerState>>>,
+    logger: Arc<logger::LoggerShared>,
     cleaner: StdMutex<Vec<QueuedReference>>,
     generation: AtomicU64,
     ui_event_listening: AtomicBool,
@@ -315,6 +315,7 @@ where
 impl Drop for HmDriverInner {
     fn drop(&mut self) {
         debug!(target: "hm_driver_rs::driver", "HmDriverInner 释放");
+        self.terminate_logger_sync();
         let Ok(mut state) = self.state.try_lock() else {
             tracing::warn!(target: "hm_driver_rs::cleanup", "Driver 释放时会话仍被占用，无法执行兜底清理");
             return;
@@ -348,6 +349,19 @@ impl Drop for HmDriverInner {
                 let _ = session::stop_singleness_daemon(&hdc).await;
             }
         });
+    }
+}
+
+impl HmDriverInner {
+    /// Driver 释放时同步终止仍在运行的日志子进程；异步清理由 close 负责。
+    fn terminate_logger_sync(&self) {
+        match self.logger.state.try_lock() {
+            Ok(mut state) => state.terminate_sync(),
+            Err(_) => debug!(
+                target: "hm_driver_rs::logger",
+                "Driver 释放时日志状态仍被占用，跳过同步终止"
+            ),
+        }
     }
 }
 
@@ -499,7 +513,7 @@ impl HmDriver {
     /// 先停止设备日志任务并处理已排队的远端引用，再关闭 RPC、移除驱动创建的转发；
     /// [`DriverConfig::kill_daemon_on_close`] 为 `true` 时还会停止 singleness daemon。
     /// 自定义 [`forward`](Self::forward) 由调用方移除，系统设置和网络场景由调用方恢复。
-    /// 清理错误会返回给调用方，会话仍标记为关闭；再次关闭返回 `Ok(())`。
+    /// 清理错误会返回给调用方，会话仍标记为关闭；再次关闭会重试日志清理，仍失败则返回该错误。
     /// 共享此会话的克隆及远端句柄同时结束使用，后续 RPC 根据入口返回
     /// [`DriverError::DriverClosed`] 或 [`DriverError::SessionInvalid`]。
     pub async fn close(&self) -> Result<()> {
@@ -709,7 +723,7 @@ impl HmDriver {
                     api_level,
                 }),
                 network_session: Mutex::new(system::ManagedNetworkState::Idle),
-                logger: StdMutex::new(Weak::new()),
+                logger: Arc::new(logger::LoggerShared::default()),
                 cleaner: StdMutex::new(Vec::new()),
                 generation: AtomicU64::new(1),
                 ui_event_listening: AtomicBool::new(false),

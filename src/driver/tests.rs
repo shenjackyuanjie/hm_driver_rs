@@ -26,13 +26,28 @@ struct HdcStep {
     result: crate::Result<CommandOutput>,
 }
 
-fn shell_step(command: &str, stdout: &str) -> HdcStep {
+fn shell_output_step(command: &str, stdout: &str, stderr: &str) -> HdcStep {
     HdcStep {
         arguments: vec!["shell".into(), command.into()],
         result: Ok(CommandOutput {
             stdout: stdout.into(),
-            stderr: String::new(),
+            stderr: stderr.into(),
             status: 0,
+        }),
+    }
+}
+
+fn shell_step(command: &str, stdout: &str) -> HdcStep {
+    shell_output_step(command, stdout, "")
+}
+
+fn shell_status_step(command: &str, stdout: &str, stderr: &str, status: i32) -> HdcStep {
+    HdcStep {
+        arguments: vec!["shell".into(), command.into()],
+        result: Ok(CommandOutput {
+            stdout: stdout.into(),
+            stderr: stderr.into(),
+            status,
         }),
     }
 }
@@ -402,7 +417,7 @@ async fn install_app_delegates_empty_options_and_preserves_option_order() {
 }
 
 #[tokio::test]
-async fn has_app_uses_conservative_missing_markers_and_propagates_errors() {
+async fn has_app_prioritizes_valid_json_and_propagates_unrecognized_output() {
     let bundle = AppIdentifier::new("com.example.app").unwrap();
     let missing = AppIdentifier::new("com.example.missing").unwrap();
     let absent = AppIdentifier::new("com.example.absent").unwrap();
@@ -411,13 +426,13 @@ async fn has_app_uses_conservative_missing_markers_and_propagates_errors() {
     let (driver, pending) = mock_hdc_driver(vec![
         shell_step(
             "bm dump -n com.example.app",
-            "{\"name\":\"com.example.app\"}",
+            r#"{"name":"com.example.app","message":"not found","status":"未安装"}"#,
         ),
         shell_error_step(
             "bm dump -n com.example.missing",
             "stderr: Error: bundle name com.example.missing is not exist",
         ),
-        shell_step("bm dump -n com.example.absent", "not installed"),
+        shell_error_step("bm dump -n com.example.absent", "stderr: not installed"),
         shell_error_step(
             "bm dump -n com.example.denied",
             "stderr: bm dump: Permission denied",
@@ -441,26 +456,101 @@ async fn has_app_uses_conservative_missing_markers_and_propagates_errors() {
 }
 
 #[tokio::test]
-async fn has_file_quotes_paths_and_only_maps_explicit_missing_output_to_false() {
+async fn has_app_query_path_ignores_failure_text_but_respects_exit_code() {
+    let bundle = AppIdentifier::new("com.example.app").unwrap();
+    let generated = AppIdentifier::new("com.example.gen").unwrap();
+    let unknown = AppIdentifier::new("com.example.unknown").unwrap();
     let (driver, pending) = mock_hdc_driver(vec![
-        shell_step("ls '/data/local/tmp/a b'\\''c.txt'", ""),
+        // 退出码 0：合法 JSON 同时包含失败标记与 not found 文本，必须判为已安装。
         shell_step(
-            "ls '/data/local/tmp/No such file.txt'",
-            "/data/local/tmp/No such file.txt\n",
+            "bm dump -n com.example.app",
+            r#"{"name":"com.example.app","message":"failed to install app not found"}"#,
+        ),
+        // 退出码 0：非 JSON 的设备回执含失败标记，仍按缺失模式判定。
+        shell_step(
+            "bm dump -n com.example.gen",
+            "[Info]App install path:x msg:error: failed to install app not found",
+        ),
+        // 退出码非 0：查询路径同样返回命令错误，不去解析 stdout。
+        shell_status_step(
+            "bm dump -n com.example.unknown",
+            r#"{"name":"com.example.unknown"}"#,
+            "",
+            1,
+        ),
+    ])
+    .await;
+
+    assert!(driver.has_app(&bundle).await.unwrap());
+    assert!(!driver.has_app(&generated).await.unwrap());
+    assert!(matches!(
+        driver.has_app(&unknown).await,
+        Err(DriverError::HdcCommand { code: Some(1), .. })
+    ));
+    assert!(pending.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn has_file_handles_zero_exit_missing_errors_without_scanning_stdout() {
+    let (driver, pending) = mock_hdc_driver(vec![
+        shell_step("ls -d -- '/data/local/tmp/a b'\\''c.txt'", ""),
+        shell_step(
+            "ls -d -- '/data/local/tmp/keywords.txt'",
+            "No such file\n不存在",
+        ),
+        shell_output_step(
+            "ls -d -- '/data/local/tmp/zero-en.txt'",
+            "",
+            "ls: '/data/local/tmp/zero-en.txt': No such file or directory",
+        ),
+        shell_output_step(
+            "ls -d -- '/data/local/tmp/zero-cn.txt'",
+            "",
+            "ls: '/data/local/tmp/zero-cn.txt': 不存在",
+        ),
+        shell_output_step(
+            "ls -d -- '/data/local/tmp/warning.txt'",
+            "",
+            "warning: No such file configuration was loaded",
+        ),
+        shell_output_step(
+            "ls -d -- '/data/local/tmp/nonempty.txt'",
+            "payload\n",
+            "ls: '/data/local/tmp/nonempty.txt': No such file or directory",
         ),
         shell_error_step(
-            "ls '/data/local/tmp/missing.txt'",
+            "ls -d -- '/data/local/tmp/missing.txt'",
             "stderr: ls: '/data/local/tmp/missing.txt': No such file or directory",
         ),
-        shell_step(
-            "ls '/data/local/tmp/不存在.txt'",
-            "/data/local/tmp/不存在.txt\n",
-        ),
-        shell_step("ls '/data/local/tmp/missing-cn.txt'", "ls: 不存在"),
         shell_error_step(
-            "ls '/data/local/tmp/secret.txt'",
+            "ls -d -- '/data/local/tmp/missing-cn.txt'",
+            "stderr: ls: '/data/local/tmp/missing-cn.txt': 不存在",
+        ),
+        shell_error_step(
+            "ls -d -- '/data/local/tmp/secret.txt'",
             "stderr: ls: '/data/local/tmp/secret.txt': Permission denied",
         ),
+        // 路径本身包含缺失诊断词、但设备诊断是权限错误：不得当作不存在。
+        shell_error_step(
+            "ls -d -- '/data/local/tmp/No such file.txt'",
+            "stderr: ls: '/data/local/tmp/No such file.txt': Permission denied",
+        ),
+        // 以连字符开头的路径必须作为操作数传入，不触发 ls 选项。
+        shell_step("ls -d -- '-d'", "/data/local/tmp/-d\n"),
+        shell_step("ls -d -- '--help'", "/data/local/tmp/--help\n"),
+        // 零退出码但 stderr 是权限错误：不判为不存在。
+        shell_output_step(
+            "ls -d -- '/data/local/tmp/denied-zero.txt'",
+            "",
+            "ls: '/data/local/tmp/denied-zero.txt': Permission denied",
+        ),
+        HdcStep {
+            arguments: vec![
+                "shell".into(),
+                "ls -d -- '/data/local/tmp/protocol.txt'".into(),
+            ],
+            result: Err(DriverError::Protocol("模拟协议错误".into())),
+        },
     ])
     .await;
 
@@ -468,7 +558,31 @@ async fn has_file_quotes_paths_and_only_maps_explicit_missing_output_to_false() 
     assert!(driver.has_file("/data/local/tmp/a b'c.txt").await.unwrap());
     assert!(
         driver
-            .has_file("/data/local/tmp/No such file.txt")
+            .has_file("/data/local/tmp/keywords.txt")
+            .await
+            .unwrap()
+    );
+    assert!(
+        !driver
+            .has_file("/data/local/tmp/zero-en.txt")
+            .await
+            .unwrap()
+    );
+    assert!(
+        !driver
+            .has_file("/data/local/tmp/zero-cn.txt")
+            .await
+            .unwrap()
+    );
+    assert!(
+        driver
+            .has_file("/data/local/tmp/warning.txt")
+            .await
+            .unwrap()
+    );
+    assert!(
+        driver
+            .has_file("/data/local/tmp/nonempty.txt")
             .await
             .unwrap()
     );
@@ -478,7 +592,6 @@ async fn has_file_quotes_paths_and_only_maps_explicit_missing_output_to_false() 
             .await
             .unwrap()
     );
-    assert!(driver.has_file("/data/local/tmp/不存在.txt").await.unwrap());
     assert!(
         !driver
             .has_file("/data/local/tmp/missing-cn.txt")
@@ -488,6 +601,22 @@ async fn has_file_quotes_paths_and_only_maps_explicit_missing_output_to_false() 
     assert!(matches!(
         driver.has_file("/data/local/tmp/secret.txt").await,
         Err(DriverError::HdcCommand { .. })
+    ));
+    assert!(matches!(
+        driver.has_file("/data/local/tmp/No such file.txt").await,
+        Err(DriverError::HdcCommand { .. })
+    ));
+    assert!(driver.has_file("-d").await.unwrap());
+    assert!(driver.has_file("--help").await.unwrap());
+    assert!(
+        driver
+            .has_file("/data/local/tmp/denied-zero.txt")
+            .await
+            .unwrap()
+    );
+    assert!(matches!(
+        driver.has_file("/data/local/tmp/protocol.txt").await,
+        Err(DriverError::Protocol(_))
     ));
     assert!(pending.lock().unwrap().is_empty());
 }

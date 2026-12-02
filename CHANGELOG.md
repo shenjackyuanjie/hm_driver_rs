@@ -4,6 +4,74 @@
 开发期间将每次变更补入当前未发布版本，按新增、变更、修复、依赖和文档分类。
 发布时将「未发布」替换为实际发布日期（`YYYY-MM-DD`），并固定对应 Git tag。
 
+## 1.2.0（未发布）
+
+### 新增
+
+- Hypium `26.0.1.105` 来源基线与 ARM64 Agent `v1.2.5`；其余四个 Agent 保持不变，
+  版本分流和 `localabstract:uitest_socket` transport 沿用现有规则。
+- `InputTextMode`、`input_text_at_with_mode()`、`Element::input_text_with_mode()` 和
+  `input_text_on_current_cursor()`；`KeyPressMode`、`press_key_with_mode()`、
+  `press_key_code_with_mode()` 以及 `CursorDirection` / `move_cursor()`。
+- `DisplayDensity`、`display_density()`、`set_display_rotation_enabled()`、
+  `set_sleep_time()`、`restore_sleep_time()`、`suspend_display()` 和 `is_display_locked()`。
+- `start_app_with_params()`、`install_app_with_options()`、`has_app()` 和 `has_file()`。
+- `start_network_simulation_by_id()`、`start_network_simulation()` 和
+  `stop_network_simulation()` 托管网络会话。
+- `DeviceLogger` 及 blocking 日志门面：支持 hilog 抓取、过滤、setup/restore 命令、
+  停止清理和关键字次数检查。
+
+### 变更
+
+- `HYPIUM_ALIGNMENT_VERSION` 更新为 `26.0.1.105`。`v1.2.5` 保持
+  `official_reference_only`，不继承 `v1.2.3` 的真机验证状态。
+- API Level 20 及以上时，`XPathElement::input_text()` 使用当前焦点输入路径；旧版或
+  API Level 未知时保留原坐标输入路径。
+
+### 修复
+
+- DeviceLogger 在拉取或远端删除失败时保留设备端日志以便重试；进程树终止采用
+  TERM→KILL 升级，并在终止失败时继续执行可执行的 killall、拉取和 restore 清理。
+  整理停止失败、restore 待重试和关键字精确次数检查语义，避免失败后丢失清理状态。
+- `has_app()` 优先解析合法 JSON，不再把 JSON 内容中的 `not found` / `未安装`
+  误判为不存在；无法识别的成功输出返回 `Protocol`。
+- `has_file()` 仅将空 stdout 且 stderr 明确不存在，或 `HdcCommand` 明确缺失错误映射
+  为 `false`；stdout 非空、警告文本、权限和协议错误不再误判。
+- 复审修复：DeviceLogger 状态改由 Driver 长期持有，外部句柄全部释放后 `close()` 仍能
+  停止抓取、拉取日志、删除设备临时文件并执行 restore；`start_log()` 与关闭共用门闩，
+  关闭开始后启动返回 `DriverClosed`，进行中的启动会让关闭等待其结束。释放句柄不再
+  终止本地进程。
+- 复审修复：托管网络启动在发送启动命令前记录待确认状态；调用取消、超时或输出无法
+  识别时保留该状态，后续 `stop_network_simulation()` 或新的托管启动会先停止并按需
+  删除自定义配置，准备阶段失败与设备明确拒绝启动时回到空闲状态。
+- 复审修复：进程终止在组长退出后继续检测进程组，后代忽略 TERM 时等待超时后对整个
+  进程组发送 SIGKILL；Windows 保留 `taskkill /T /F`，其他平台回退直接强制终止。
+- 复审修复：`has_app()` 使用只按退出码判定的查询路径，stdout 中的
+  `failed to install`、`app not found` 等文本不再提前变成命令错误。
+- 复审修复：`has_file()` 改用 `ls -d -- <path>`，缺失判定收紧到诊断原因后缀；
+  前导连字符路径、回显路径中的同名单词和权限错误不再被误判为不存在。
+- 复审修复：长短 HDC 命令的 DEBUG 日志记录脱敏命令行，`-t` / `--target` 后的参数与
+  参数内出现的序列号原文都替换为 `<redacted>`。
+- 复审修复：`check_log()` / `check_not_exist_keyword()` 在同一状态锁内停止抓取并
+  打开日志文件，之后在锁外读取该快照；过滤字面量模式使用 `grep -F`，正则模式使用
+  `grep -E`，两者都保留 `--`。
+
+### 文档与测试
+
+- 修正 `HmDriver::close()` 文档：再次关闭会重试日志清理，仍失败则返回该错误。
+- 补充本轮 API 的用法、feature/API Level 限制、DeviceLogger 清理要求、托管与显式
+  网络 API 的混用限制，以及存在性查询对设备输出的依赖。
+- 补充复审修复后的语义：logger 句柄释放与关闭门闩、托管网络待确认状态、进程组终止、
+  查询命令的退出码判定、`has_file()` 的安全探测与诊断后缀、命令行脱敏，以及
+  `grep -F` / `grep -E` 两种过滤方言。
+- 主机侧验证覆盖单元测试、模拟 HDC/RPC、feature 组合、文档测试、Clippy、格式检查、
+  Cargo 打包清单和五个 Agent 的字节/哈希核验；复审修复新增挂起命令取消、并发启动/
+  关闭、重复关闭、字面量过滤和 unix 真实进程组清理的回归测试。
+- 本轮新增能力均尚未完成真机验证；`v1.2.5` 的连接、部署、forward、RPC 与 UI 操作
+  仍列为待补真机验证。
+
+[查看相对 1.1.0 的变更](https://github.com/shenjackyuanjie/hm_driver_rs/compare/v1.1.0...HEAD)
+
 ## 1.1.0（2026-10-08）
 
 ### 新增

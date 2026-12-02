@@ -119,7 +119,9 @@ async fn main() -> Result<()> {
 
 设备序列号使用 `DeviceSerial` 包装。其 `Debug` 和 `Display` 输出始终是脱敏值
 （分别为 `DeviceSerial(<redacted>)` 和 `<redacted>`）；只有显式调用
-`expose_secret()` 才能取得原值，调用方不应把原值写入日志。
+`expose_secret()` 才能取得原值，调用方不应把原值写入日志。驱动自己的 DEBUG 日志
+记录脱敏后的命令行：`-t` / `--target` 后的参数与参数内出现的序列号原文都替换为
+`<redacted>`。
 
 `HdcConfig` 可以设置：
 
@@ -163,7 +165,31 @@ session generation。
   singleness daemon；
 - 如果最后一个 Driver/Element 句柄直接释放，驱动会尽力在后台清理远端引用、自有
   forward 和配置要求停止的 daemon，但该兜底无法返回清理错误，也不替代确定性的
-  `close()`。
+  `close()`；
+- 使用 `DeviceLogger` 时，`start_log()` 后应调用 `stop_log()` 完成日志拉取、远端临时
+  文件删除和 restore 命令；`close()` 也会停止日志任务。日志状态由 Driver 持有，
+  释放 logger 句柄不会中断抓取，也不会丢失设备临时路径或待执行的 restore；
+  `close()` 仍然能完成完整清理。关闭开始后再调用 `start_log()` 返回
+  `DriverError::DriverClosed`，进行中的启动会让关闭流程等待其结束。
+
+## 1.2.0 能力与限制
+
+- `InputTextMode`、`input_text_at_with_mode()` 和 `input_text_on_current_cursor()`
+  在指定模式或焦点输入时要求 API Level 20 及以上；`Element::input_text_with_mode()`
+  具有相同限制。
+- `has_app()` 复用 `bm dump -n` 的查询执行路径：只按退出码判定命令成败，
+  stdout 中的 `failed to install`、`app not found` 等文本不会提前变成命令错误；
+  只有明确不存在/未安装输出返回 `false`，成功输出仍须为可解析 JSON。`has_file()`
+  使用 `ls -d -- <path>` 探测，只有诊断行以不存在原因后缀结尾才返回 `false`，
+  前导连字符路径与回显路径中的同名单词不会被误判。两者都可能受设备版本、语言和
+  工具实现影响。
+- `start_network_simulation_by_id()`、`start_network_simulation()` 和
+  `stop_network_simulation()` 维护本地托管状态；启动命令发出后若调用被取消、
+  超时或输出无法识别，状态保持“待确认”，后续 `stop_network_simulation()` 或新的
+  托管启动会先尝试停止并按需删除配置。托管会话期间应统一使用托管接口，不建议与
+  `start_network_scenario()` 等显式场景 API 混用。
+- ARM64 Agent `v1.2.5` 当前为 `official_reference_only`；本轮新增能力均未完成真机
+  验证，接入时应保留设备输出和清理失败的处理路径。
 
 ## 原始 Hypium API
 

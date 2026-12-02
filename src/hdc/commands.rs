@@ -49,6 +49,15 @@ impl HdcRunner {
         .await
     }
 
+    /// 执行查询类 shell 命令：只按退出码判定成败，不因 stdout 文本中的失败标记提前失败。
+    pub(crate) async fn shell_query(&self, command: &str) -> Result<CommandOutput> {
+        self.run_query(
+            [OsString::from("shell"), OsString::from(command)],
+            self.inner.config.command_timeout,
+        )
+        .await
+    }
+
     /// 执行返回带已知前缀文本数据的命令，不扫描有效数据内容中的失败标记。
     pub(crate) async fn shell_with_stdout_prefix(
         &self,

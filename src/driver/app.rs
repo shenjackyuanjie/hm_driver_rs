@@ -136,21 +136,36 @@ impl HmDriver {
 
     /// 判断指定包名的应用是否已安装。
     ///
-    /// 复用 `bm dump -n`；只有输出明确表示 bundle/app 不存在或未安装时返回 `false`。
-    /// 权限、设备离线、JSON 和其他命令错误原样返回。成功输出仍按应用信息 JSON 校验。
+    /// 复用 `bm dump -n` 的查询执行路径：只按退出码判定命令成败，stdout 中出现的
+    /// `failed to install`、`app not found` 等文本不会提前变成命令错误。退出码为 0
+    /// 且 stdout 可解析为 JSON 对象时返回 `true`；只有命令失败或非 JSON 输出匹配严格
+    /// 缺失模式时返回 `false`。无法识别的成功输出返回 [`DriverError::Protocol`]，
+    /// 权限、设备离线和其他命令错误原样返回。
     pub async fn has_app(&self, bundle: &AppIdentifier) -> Result<bool> {
-        let output = match self.inner.hdc.shell(app_info_command(bundle)).await {
+        let command = app_info_command(bundle);
+        let output = match self.inner.hdc.shell_query(&command).await {
             Ok(output) => output,
-            Err(DriverError::HdcCommand { message, .. }) if is_explicit_missing_app(&message) => {
+            Err(DriverError::HdcCommand { message, .. })
+                if is_explicit_missing_app_error(&message) =>
+            {
                 return Ok(false);
             }
             Err(error) => return Err(error),
         };
-        if is_explicit_missing_app(&format!("{}\n{}", output.stdout, output.stderr)) {
-            return Ok(false);
+        match parse_app_info_output(&output.stdout) {
+            Ok(_) => Ok(true),
+            Err(_)
+                if is_explicit_missing_app_error(&format!(
+                    "{}\n{}",
+                    output.stdout, output.stderr
+                )) =>
+            {
+                Ok(false)
+            }
+            Err(_) => Err(DriverError::Protocol(
+                "应用存在性查询输出不是可识别的 JSON 对象".into(),
+            )),
         }
-        parse_app_info_output(&output.stdout)?;
-        Ok(true)
     }
 
     /// 解析应用的 Ability 列表。
@@ -247,31 +262,37 @@ fn parse_app_info_output(output: &str) -> Result<Value> {
     serde_json::from_str(&output[start..=end]).map_err(DriverError::Json)
 }
 
-fn is_explicit_missing_app(output: &str) -> bool {
-    let lower = output.to_ascii_lowercase();
-    let bundle_context = lower.contains("bundle");
-    let app_context = lower.contains("app") || lower.contains("application");
-    let explicit_line = output.lines().any(|line| {
+fn is_explicit_missing_app_error(output: &str) -> bool {
+    output.lines().any(|line| {
+        let line = line.trim();
+        let lower = line.to_ascii_lowercase();
+        let bundle_context = lower.contains("bundle");
+        let app_context = lower.contains("app") || lower.contains("application");
+        let candidate = lower
+            .strip_prefix("stderr:")
+            .or_else(|| lower.strip_prefix("stdout:"))
+            .unwrap_or(&lower)
+            .trim();
         matches!(
-            line.trim().to_ascii_lowercase().as_str(),
+            candidate,
             "not found" | "does not exist" | "not installed" | "不存在" | "未安装"
-        )
-    });
-    explicit_line
-        || (bundle_context
+        ) || (bundle_context
             && (lower.contains("not found")
                 || lower.contains("does not exist")
                 || lower.contains("not exist")
                 || lower.contains("not installed")
                 || lower.contains("cannot find")
                 || lower.contains("could not find")))
-        || (app_context && (lower.contains("not found") || lower.contains("not installed")))
-        || lower.contains("no such bundle")
-        || ((output.contains("不存在") || output.contains("未安装"))
-            && (lower.contains("bundle")
-                || lower.contains("bm dump")
-                || lower.contains("error")
-                || lower.contains("fail")))
+            || (app_context && (lower.contains("not found") || lower.contains("not installed")))
+            || lower.contains("no such bundle")
+            || ((line.contains("不存在") || line.contains("未安装"))
+                && (lower.contains("bundle")
+                    || lower.contains("bm dump")
+                    || lower.contains("error")
+                    || lower.contains("fail")
+                    || lower.contains("stderr:")
+                    || lower.contains("stdout:")))
+    })
 }
 
 /// 单引号包裹 shell 参数，并对参数内的单引号做转义。

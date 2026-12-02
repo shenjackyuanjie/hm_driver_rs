@@ -25,6 +25,15 @@ pub(super) enum ManagedNetworkState {
         /// 是否为自定义场景配置。
         custom: bool,
     },
+    /// 已向设备发送变更命令但未确认结果（调用被取消、超时或输出异常）。
+    ///
+    /// 设备可能已经启动该场景；后续 stop 或新的托管 start 会先尝试停止并按需删除配置。
+    Unconfirmed {
+        /// 命令涉及的场景 ID。
+        scenario_id: u32,
+        /// 是否为自定义场景配置。
+        custom: bool,
+    },
 }
 
 impl HmDriver {
@@ -327,6 +336,16 @@ impl HmDriver {
     /// 调用方应串行修改场景列表。启动失败时尝试删除新配置并返回原错误。
     /// API Level/工具要求见 [`enable_network_simulation`](Self::enable_network_simulation)。
     pub async fn start_custom_network_scenario(&self, scenario: &NetworkScenario) -> Result<u32> {
+        let scenario_id = self.create_custom_network_scenario(scenario).await?;
+        if let Err(error) = self.start_network_scenario(scenario_id).await {
+            let _ = self.delete_network_scenario(scenario_id).await;
+            return Err(error);
+        }
+        Ok(scenario_id)
+    }
+
+    /// 创建自定义场景配置并返回设备分配的场景 ID。
+    async fn create_custom_network_scenario(&self, scenario: &NetworkScenario) -> Result<u32> {
         scenario.validate()?;
         self.enable_network_simulation().await?;
         let before: BTreeSet<_> = self
@@ -365,12 +384,7 @@ impl HmDriver {
                 added.len()
             )));
         }
-        let scenario_id = *added.first().expect("已检查新增场景数量");
-        if let Err(error) = self.start_network_scenario(scenario_id).await {
-            let _ = self.delete_network_scenario(scenario_id).await;
-            return Err(error);
-        }
-        Ok(scenario_id)
+        Ok(*added.first().expect("已检查新增场景数量"))
     }
 
     /// 停止指定网络模拟场景。
@@ -400,52 +414,98 @@ impl HmDriver {
 
     /// 托管启动已有网络模拟场景。
     ///
-    /// 启动前会停止当前托管场景，并自动启用网络模拟。显式场景 API 与托管接口混用可能
-    /// 使本地状态与设备状态不一致；托管会话期间应统一使用托管接口。
+    /// 启动前会停止当前托管场景，并自动启用网络模拟。发送启动命令前会先把本地状态
+    /// 记为待确认；命令被取消、超时或输出无法识别时保留该状态，后续 stop 或新的
+    /// 托管 start 会先尝试停止并按需删除，不会静默返回成功。设备明确拒绝启动命令
+    /// 或启动前的准备（API Level、工具、启用）失败时不保留待确认状态。
+    /// 显式场景 API 与托管接口混用可能使本地状态与设备状态不一致；托管会话期间应
+    /// 统一使用托管接口。
     pub async fn start_network_simulation_by_id(&self, scenario_id: u32) -> Result<()> {
         validate_scenario_id(scenario_id)?;
         let mut state = self.inner.network_session.lock().await;
         self.stop_managed_network_locked(&mut state).await?;
-        self.start_network_scenario(scenario_id).await?;
-        *state = ManagedNetworkState::Active {
+        // 准备阶段的失败没有发送启动命令，设备场景状态未变。
+        self.enable_network_simulation().await?;
+        *state = ManagedNetworkState::Unconfirmed {
             scenario_id,
             custom: false,
         };
-        Ok(())
+        match self.apply_network_start(scenario_id).await {
+            Ok(()) => {
+                *state = ManagedNetworkState::Active {
+                    scenario_id,
+                    custom: false,
+                };
+                Ok(())
+            }
+            Err(error) => {
+                reconcile_failed_start(&mut state, scenario_id, false, &error);
+                Err(error)
+            }
+        }
     }
 
     /// 托管创建并启动自定义网络模拟场景。
     ///
-    /// 启动前会停止当前托管场景。自定义场景停止时会自动删除配置；创建或启动失败时
-    /// 不保留旧的激活状态。显式场景 API 与托管接口不应混用。
+    /// 启动前会停止当前托管场景。自定义场景停止时会自动删除配置；创建失败时不保留
+    /// 旧的激活状态。启动命令发送后会先记为待确认，取消、超时或输出无法识别时保留，
+    /// 由后续 stop 或新的托管 start 停止并删除配置。显式场景 API 与托管接口不应混用。
     pub async fn start_network_simulation(&self, scenario: NetworkScenario) -> Result<()> {
         scenario.validate()?;
         let mut state = self.inner.network_session.lock().await;
         self.stop_managed_network_locked(&mut state).await?;
-        let scenario_id = self.start_custom_network_scenario(&scenario).await?;
-        *state = ManagedNetworkState::Active {
+        let scenario_id = self.create_custom_network_scenario(&scenario).await?;
+        *state = ManagedNetworkState::Unconfirmed {
             scenario_id,
             custom: true,
         };
-        Ok(())
+        match self.apply_network_start(scenario_id).await {
+            Ok(()) => {
+                *state = ManagedNetworkState::Active {
+                    scenario_id,
+                    custom: true,
+                };
+                Ok(())
+            }
+            Err(error) => {
+                reconcile_failed_start(&mut state, scenario_id, true, &error);
+                Err(error)
+            }
+        }
     }
 
     /// 停止当前托管网络模拟场景。
     ///
-    /// 没有激活场景时返回 `true`。自定义场景停止成功后会删除配置；删除失败仍清除
-    /// 本地激活状态并返回错误。停止失败时保留激活状态，以便调用方重试。
+    /// 没有激活场景时返回 `true`。待确认的场景同样会尝试停止并按需删除配置，
+    /// 避免取消或超时后遗留设备端状态。自定义场景停止成功后会删除配置；删除失败仍清除
+    /// 本地激活状态并返回错误。停止失败时保留当前状态，以便调用方重试。
     pub async fn stop_network_simulation(&self) -> Result<bool> {
         let mut state = self.inner.network_session.lock().await;
         self.stop_managed_network_locked(&mut state).await
     }
 
+    /// 发送启动命令；准备工作已由调用方完成。
+    async fn apply_network_start(&self, scenario_id: u32) -> Result<()> {
+        let output = self
+            .inner
+            .hdc
+            .shell(format!("netcopilot -s {scenario_id}"))
+            .await
+            .map(|output| output.stdout)?;
+        require_network_success("启动网络模拟场景", &output)
+    }
+
     async fn stop_managed_network_locked(&self, state: &mut ManagedNetworkState) -> Result<bool> {
-        let ManagedNetworkState::Active {
-            scenario_id,
-            custom,
-        } = *state
-        else {
-            return Ok(true);
+        let (scenario_id, custom) = match *state {
+            ManagedNetworkState::Idle => return Ok(true),
+            ManagedNetworkState::Active {
+                scenario_id,
+                custom,
+            }
+            | ManagedNetworkState::Unconfirmed {
+                scenario_id,
+                custom,
+            } => (scenario_id, custom),
         };
         self.stop_network_scenario(scenario_id).await?;
         *state = ManagedNetworkState::Idle;
@@ -624,6 +684,24 @@ fn remote_font_path(local: &Path) -> String {
     )
 }
 
+/// 启动命令失败后的托管状态：设备明确拒绝时确认未启动，其余情况保留待确认状态。
+fn reconcile_failed_start(
+    state: &mut ManagedNetworkState,
+    scenario_id: u32,
+    custom: bool,
+    error: &DriverError,
+) {
+    *state = match error {
+        // 非零退出码或明确的失败标记：设备拒绝了启动命令，场景没有启动。
+        DriverError::HdcCommand { .. } => ManagedNetworkState::Idle,
+        // 超时、进程启动失败或输出无法识别：结果未知，保留待确认供后续清理。
+        _ => ManagedNetworkState::Unconfirmed {
+            scenario_id,
+            custom,
+        },
+    };
+}
+
 fn validate_scenario_id(scenario_id: u32) -> Result<()> {
     if scenario_id == 0 {
         Err(DriverError::InvalidArgument(
@@ -799,42 +877,71 @@ mod tests {
         HmDriver,
         std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<Step>>>,
     ) {
+        mock_driver_with_delay(steps, api_level, Vec::new()).await
+    }
+
+    /// 构造 mock Driver；hang_commands 中的设备命令会挂起直到调用方取消。
+    async fn mock_driver_with_delay(
+        steps: Vec<Step>,
+        api_level: Option<u32>,
+        hang_commands: Vec<String>,
+    ) -> (
+        HmDriver,
+        std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<Step>>>,
+    ) {
         use crate::hdc::{CommandOutput, HdcRunner};
         use crate::rpc::{ApiDialect, RpcClient};
         use std::sync::{Arc, Mutex};
         use std::time::Duration;
         let pending = Arc::new(Mutex::new(std::collections::VecDeque::from(steps)));
         let handler_pending = pending.clone();
-        let font_path = Mutex::new(String::new());
-        let hdc = HdcRunner::with_test_handler(move |arguments| {
-            let mut arguments: Vec<_> = arguments
-                .iter()
-                .map(|argument| argument.to_string_lossy().into_owned())
-                .collect();
-            let mut font_path = font_path.lock().unwrap();
-            if arguments.first().is_some_and(|arg| arg == "file") {
-                assert_eq!(arguments.len(), 4);
-                assert!(arguments[3].starts_with("/data/local/tmp/hm_driver_font_"));
-                assert!(arguments[3].ends_with(".ttf"));
-                *font_path = arguments[3].clone();
-            }
-            if !font_path.is_empty() {
-                for argument in &mut arguments {
-                    *argument = argument.replace(font_path.as_str(), "<font>");
-                }
-            }
-            let expected = handler_pending
-                .lock()
-                .unwrap()
-                .pop_front()
-                .expect("非预期 HDC 调用");
-            assert_eq!(arguments, expected.arguments);
-            expected.result.map(|stdout| CommandOutput {
-                stdout,
-                stderr: String::new(),
-                status: 0,
-            })
-        });
+        let font_path = Arc::new(Mutex::new(String::new()));
+        let handler_font_path = font_path.clone();
+        let hang_commands = Arc::new(hang_commands);
+        let hdc =
+            HdcRunner::with_test_async_handler(move |raw_arguments: Vec<std::ffi::OsString>| {
+                let handler_pending = handler_pending.clone();
+                let font_path = handler_font_path.clone();
+                let hang_commands = hang_commands.clone();
+                Box::pin(async move {
+                    let mut arguments: Vec<_> = raw_arguments
+                        .iter()
+                        .map(|argument| argument.to_string_lossy().into_owned())
+                        .collect();
+                    {
+                        let mut font_path = font_path.lock().unwrap();
+                        if arguments.first().is_some_and(|arg| arg == "file") {
+                            assert_eq!(arguments.len(), 4);
+                            assert!(arguments[3].starts_with("/data/local/tmp/hm_driver_font_"));
+                            assert!(arguments[3].ends_with(".ttf"));
+                            *font_path = arguments[3].clone();
+                        }
+                        if !font_path.is_empty() {
+                            for argument in &mut arguments {
+                                *argument = argument.replace(font_path.as_str(), "<font>");
+                            }
+                        }
+                    }
+                    let expected = handler_pending
+                        .lock()
+                        .unwrap()
+                        .pop_front()
+                        .expect("非预期 HDC 调用");
+                    assert_eq!(arguments, expected.arguments);
+                    if hang_commands
+                        .iter()
+                        .any(|command| command == &expected.arguments[1])
+                    {
+                        // 保持挂起，让调用方通过超时取消本次 HDC 调用。
+                        std::future::pending::<()>().await;
+                    }
+                    expected.result.map(|stdout| CommandOutput {
+                        stdout,
+                        stderr: String::new(),
+                        status: 0,
+                    })
+                })
+            });
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
             .await
             .unwrap();
@@ -876,8 +983,13 @@ mod tests {
             "Success",
         ));
         steps.extend(network("-p", "1 | Elevator\n1000 | Custom\n"));
-        steps.extend(network("-e 1", "Success"));
-        steps.extend(network("-s 1000", start_output));
+        steps.push(shell("netcopilot -s 1000", start_output));
+        steps
+    }
+
+    fn by_id_start_steps(scenario_id: u32, output: &str) -> Vec<Step> {
+        let mut steps = network("-e 1", "Success");
+        steps.push(shell(&format!("netcopilot -s {scenario_id}"), output));
         steps
     }
 
@@ -1099,8 +1211,7 @@ mod tests {
 
     #[tokio::test]
     async fn managed_network_by_id_enables_starts_and_stops() {
-        let mut steps = network("-e 1", "Success");
-        steps.extend(network("-s 6", "Success"));
+        let mut steps = by_id_start_steps(6, "Success");
         steps.extend(network("-e 1", "Success"));
         steps.extend(network("-c 6", "Success"));
         let (driver, pending) = mock_driver(steps, Some(26)).await;
@@ -1150,12 +1261,10 @@ mod tests {
 
     #[tokio::test]
     async fn managed_network_switch_stops_previous_before_starting_next() {
-        let mut steps = network("-e 1", "Success");
-        steps.extend(network("-s 6", "Success"));
+        let mut steps = by_id_start_steps(6, "Success");
         steps.extend(network("-e 1", "Success"));
         steps.extend(network("-c 6", "Success"));
-        steps.extend(network("-e 1", "Success"));
-        steps.extend(network("-s 1", "Success"));
+        steps.extend(by_id_start_steps(1, "Success"));
         let (driver, pending) = mock_driver(steps, Some(26)).await;
 
         driver.start_network_simulation_by_id(6).await.unwrap();
@@ -1171,7 +1280,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn managed_network_start_failures_leave_idle_state() {
+    async fn managed_network_prepare_failure_returns_idle() {
+        // 启用模拟失败发生在发送启动命令之前，设备场景状态未变。
         let (driver, pending) = mock_driver(network("-e 1", "Failed"), Some(26)).await;
         assert!(matches!(
             driver.start_network_simulation_by_id(6).await,
@@ -1179,22 +1289,110 @@ mod tests {
         ));
         assert_eq!(managed_state(&driver).await, ManagedNetworkState::Idle);
         assert!(pending.lock().unwrap().is_empty());
+    }
 
-        let mut steps = network("-e 1", "Success");
-        steps.extend(network("-s 6", "Failed"));
+    #[tokio::test]
+    async fn managed_network_unconfirmed_start_is_cleaned_by_stop() {
+        // 启动命令已发送但输出无法确认：保留待确认状态，后续 stop 必须停止场景。
+        let mut steps = by_id_start_steps(6, "Failed");
+        steps.extend(network("-e 1", "Success"));
+        steps.extend(network("-c 6", "Success"));
         let (driver, pending) = mock_driver(steps, Some(26)).await;
         assert!(matches!(
             driver.start_network_simulation_by_id(6).await,
             Err(DriverError::Protocol(_))
+        ));
+        assert_eq!(
+            managed_state(&driver).await,
+            ManagedNetworkState::Unconfirmed {
+                scenario_id: 6,
+                custom: false,
+            }
+        );
+        assert!(driver.stop_network_simulation().await.unwrap());
+        assert_eq!(managed_state(&driver).await, ManagedNetworkState::Idle);
+        assert!(pending.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn managed_network_rejected_start_command_returns_idle() {
+        // 设备明确拒绝启动命令（非零退出码）时场景没有启动。
+        let mut steps = network("-e 1", "Success");
+        steps.push(Step {
+            arguments: vec!["shell".into(), "netcopilot -s 6".into()],
+            result: Err(DriverError::HdcCommand {
+                code: Some(1),
+                message: "start rejected".into(),
+            }),
+        });
+        let (driver, pending) = mock_driver(steps, Some(26)).await;
+        assert!(matches!(
+            driver.start_network_simulation_by_id(6).await,
+            Err(DriverError::HdcCommand { .. })
         ));
         assert_eq!(managed_state(&driver).await, ManagedNetworkState::Idle);
         assert!(pending.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
-    async fn managed_network_custom_start_failure_keeps_idle_state() {
+    async fn managed_network_start_timeout_keeps_unconfirmed_and_stop_cleans() {
+        let mut steps = by_id_start_steps(6, "Success");
+        steps.extend(network("-e 1", "Success"));
+        steps.extend(network("-c 6", "Success"));
+        let (driver, pending) =
+            mock_driver_with_delay(steps, Some(26), vec!["netcopilot -s 6".into()]).await;
+
+        let start = tokio::time::timeout(
+            Duration::from_millis(50),
+            driver.start_network_simulation_by_id(6),
+        )
+        .await;
+        assert!(start.is_err(), "挂起的启动命令应被取消");
+        assert_eq!(
+            managed_state(&driver).await,
+            ManagedNetworkState::Unconfirmed {
+                scenario_id: 6,
+                custom: false,
+            }
+        );
+        assert!(driver.stop_network_simulation().await.unwrap());
+        assert_eq!(managed_state(&driver).await, ManagedNetworkState::Idle);
+        assert!(pending.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn managed_network_new_start_cleans_unconfirmed_previous() {
+        let mut steps = by_id_start_steps(6, "Success");
+        steps.extend(network("-e 1", "Success"));
+        steps.extend(network("-c 6", "Success"));
+        steps.extend(by_id_start_steps(1, "Success"));
+        let (driver, pending) =
+            mock_driver_with_delay(steps, Some(26), vec!["netcopilot -s 6".into()]).await;
+
+        let start = tokio::time::timeout(
+            Duration::from_millis(50),
+            driver.start_network_simulation_by_id(6),
+        )
+        .await;
+        assert!(start.is_err(), "挂起的启动命令应被取消");
+        // 新的托管启动会先停止未确认的上一个场景，再启动新场景。
+        driver.start_network_simulation_by_id(1).await.unwrap();
+        assert_eq!(
+            managed_state(&driver).await,
+            ManagedNetworkState::Active {
+                scenario_id: 1,
+                custom: false,
+            }
+        );
+        assert!(pending.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn managed_network_custom_start_failure_keeps_unconfirmed_and_deletes() {
         let scenario = NetworkScenario::new("managed", 0, 0, 0, 0, 0.0, 0.0).unwrap();
         let mut steps = custom_start_steps(&scenario, "Failed");
+        steps.extend(network("-e 1", "Success"));
+        steps.extend(network("-c 1000", "Success"));
         steps.extend(network("-d 1000", "Success"));
         let (driver, pending) = mock_driver(steps, Some(26)).await;
 
@@ -1202,14 +1400,49 @@ mod tests {
             driver.start_network_simulation(scenario).await,
             Err(DriverError::Protocol(_))
         ));
+        assert_eq!(
+            managed_state(&driver).await,
+            ManagedNetworkState::Unconfirmed {
+                scenario_id: 1000,
+                custom: true,
+            }
+        );
+        assert!(driver.stop_network_simulation().await.unwrap());
+        assert_eq!(managed_state(&driver).await, ManagedNetworkState::Idle);
+        assert!(pending.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn managed_network_custom_start_timeout_deletes_configuration() {
+        let scenario = NetworkScenario::new("managed", 100, 200, 10, 20, 0.01, 0.02).unwrap();
+        let mut steps = custom_start_steps(&scenario, "Success");
+        steps.extend(network("-e 1", "Success"));
+        steps.extend(network("-c 1000", "Success"));
+        steps.extend(network("-d 1000", "Success"));
+        let (driver, pending) =
+            mock_driver_with_delay(steps, Some(26), vec!["netcopilot -s 1000".into()]).await;
+
+        let start = tokio::time::timeout(
+            Duration::from_millis(50),
+            driver.start_network_simulation(scenario),
+        )
+        .await;
+        assert!(start.is_err(), "挂起的启动命令应被取消");
+        assert_eq!(
+            managed_state(&driver).await,
+            ManagedNetworkState::Unconfirmed {
+                scenario_id: 1000,
+                custom: true,
+            }
+        );
+        assert!(driver.stop_network_simulation().await.unwrap());
         assert_eq!(managed_state(&driver).await, ManagedNetworkState::Idle);
         assert!(pending.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
     async fn managed_network_stop_failure_keeps_active_state() {
-        let mut steps = network("-e 1", "Success");
-        steps.extend(network("-s 6", "Success"));
+        let mut steps = by_id_start_steps(6, "Success");
         steps.extend(network("-e 1", "Success"));
         steps.extend(network("-c 6", "Failed"));
         let (driver, pending) = mock_driver(steps, Some(26)).await;
@@ -1250,8 +1483,7 @@ mod tests {
 
     #[tokio::test]
     async fn managed_network_switch_stop_failure_keeps_previous_active() {
-        let mut steps = network("-e 1", "Success");
-        steps.extend(network("-s 6", "Success"));
+        let mut steps = by_id_start_steps(6, "Success");
         steps.extend(network("-e 1", "Success"));
         steps.extend(network("-c 6", "Failed"));
         let (driver, pending) = mock_driver(steps, Some(26)).await;
@@ -1273,8 +1505,7 @@ mod tests {
 
     #[tokio::test]
     async fn managed_network_switch_start_failure_clears_previous_active() {
-        let mut steps = network("-e 1", "Success");
-        steps.extend(network("-s 6", "Success"));
+        let mut steps = by_id_start_steps(6, "Success");
         steps.extend(network("-e 1", "Success"));
         steps.extend(network("-c 6", "Success"));
         steps.extend(network("-e 1", "Failed"));
@@ -1291,8 +1522,7 @@ mod tests {
 
     #[tokio::test]
     async fn managed_network_operations_serialize_on_state_mutex() {
-        let mut steps = network("-e 1", "Success");
-        steps.extend(network("-s 1", "Success"));
+        let steps = by_id_start_steps(1, "Success");
         let (driver, pending) = mock_driver(steps, Some(26)).await;
         let initial_steps = pending.lock().unwrap().len();
         let task_driver = driver.clone();

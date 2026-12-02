@@ -31,13 +31,13 @@
 | 功能 | Rust 接口与行为 |
 | --- | --- |
 | 设备发现与连接 | `discover_devices()`、`HmDriverBuilder::connect()`；选择设备、探测架构/UITest、推送 Agent、HDC forward、创建 RPC Driver |
-| Agent 资源 | 前四个 Agent 与 `.500` 官方包一致；ARM64 新分支更新为 `v1.2.5`，大小和 SHA-256 与 `.105` 官方包一致；按架构/版本选择，支持内嵌资源与外部目录 |
+| Agent 资源 | 前四个 Agent 与 `.500` 官方包一致；ARM64 新分支更新为 `v1.2.5`，大小和 SHA-256 与 `.105` 官方包一致；`v1.2.5` 为 `official_reference_only`，按架构/版本选择，支持内嵌资源与外部目录 |
 | 会话恢复与清理 | `recover()`、`close()`、远端引用清理；Element/Window 按代际重新定位 |
-| 设备与屏幕信息 | `device_info()`、`display_size()`、`display_size_for()`、`display_rotation()`、`wlan_ip()`；指定显示尺寸要求 API >= 18 |
-| 电源与解锁 | `screen_on()`、`screen_off()`、`toggle_screen_power()`、`screen_state()`、`unlock()` |
-| 显示旋转角度 | `set_display_rotation()` 设置 0°/90°/180°/270° |
+| 设备与屏幕信息 | `device_info()`、`display_size()`、`display_size_for()`、`display_density()`、`display_rotation()`、`wlan_ip()`；指定显示尺寸要求 API >= 18，显示密度要求 API >= 9 |
+| 电源与解锁 | `screen_on()`、`screen_off()`、`toggle_screen_power()`、`screen_state()`、`unlock()`、`set_sleep_time()`、`restore_sleep_time()`、`suspend_display()`、`is_display_locked()` |
+| 显示旋转 | `set_display_rotation()` 设置 0°/90°/180°/270°；`set_display_rotation_enabled()` 控制自动旋转，要求 API >= 9 |
 | 触控操作 | 点击、双击、长按、指定时长长按、滑动、拖拽、抛滑、方向/区域滑动；支持绝对和归一化坐标 |
-| 按键 | `press_key()`、`press_key_code()`、两/三键组合、返回与主页键 |
+| 按键 | `press_key()`、`press_key_code()`、两/三键组合、返回与主页键；`KeyPressMode` 支持长按/双击，`move_cursor()` 移动当前焦点光标 |
 | 多指手势 | `Gesture` / `GesturePath` 构造轨迹、停留和暂停，最多十根手指 |
 | 指关节敲击 | `knuckle_knock()` 及位置/控件入口；单/双点、单/双次，API >= 22 |
 | 指关节轨迹与圈选 | `perform_knuckle_gesture()`、`knuckle_select()` 及位置/控件入口，API >= 22；圈选半径显式校验为至少 50 像素 |
@@ -45,14 +45,15 @@
 | 触控笔 | 点击、双击、带压力长按、滑动、注入自定义轨迹 |
 | 触控板与表冠 | `touchpad_swipe()` 支持方向、手指数、速度和终点停留；`rotate_crown()` 支持正反向和速度 |
 | 隐藏键盘与清空焦点文本 | `hide_keyboard()`；`clear_text_on_current_cursor()` 使用全选和删除键；隐藏键盘按官方系统 >= 7.0.0 条件使用 |
-| 文本输入 | `Element::input_text()` 向控件输入；当前 `HmDriver::input_text()` 执行带固定 `(1, 1)` 坐标的 `Driver.inputText`，独立焦点输入列在待补项中 |
+| 文本输入 | `Element::input_text()`、`input_text_at_with_mode()` 和 `Element::input_text_with_mode()` 支持 `InputTextMode`；`input_text_on_current_cursor()` 直接输入当前焦点，要求 API >= 20；默认 `HmDriver::input_text()` 仍使用 `(1, 1)` 坐标 |
 | 剪贴板 | `write_clipboard()`、`read_clipboard()`、`clear_clipboard()`；支持空字符串和多行，读取保留内容空格，未知回显返回协议错误 |
 | 深浅色模式 | `set_view_mode(ViewMode::Dark / Light)` |
 | 系统时间/时区 | `set_system_time()`、`system_time()`、`set_timezone()`、`timezone()`；有效日期时间字符串和 IANA 时区 |
 | 字体 | `font_name()`、`install_font()`、`uninstall_font()`；唯一临时路径、清理守卫、重复安装视为成功 |
-| 网络模拟 | 启用/禁用、场景查询、内置/自定义场景启动、按 ID 停止/删除；显式管理场景生命周期，API >= 20 |
-| 应用管理 | 安装/卸载、启动/停止、清除数据、读取应用和 Ability 信息、前台应用列表、URL 打开 |
-| 文件与截图 | `push_file()`、`pull_file()`、整屏截图及方式选择、本地保存、自定义 HDC forward |
+| 网络模拟 | 启用/禁用、场景查询、内置/自定义场景启动、按 ID 停止/删除；另有 `start_network_simulation_by_id()`、`start_network_simulation()`、`stop_network_simulation()` 托管会话，API >= 20 |
+| 应用管理 | 安装/卸载、`install_app_with_options()`、`start_app_with_params()`、启动/停止、清除数据、读取应用和 Ability 信息、`has_app()`、前台应用列表、URL 打开 |
+| 文件与截图 | `push_file()`、`pull_file()`、`has_file()`、整屏截图及方式选择、本地保存、自定义 HDC forward |
+| 设备日志 | `DeviceLogger` 支持 hilog 过滤、setup/restore、`start_log()` / `stop_log()` 和关键字次数检查；完整清理依赖 `stop_log()` 或 `close()` |
 | Selector 与控件 | 属性/布尔条件、字符串匹配、前后关系、within、窗口和索引；查找、状态/属性读取、控件交互、滚动搜索、捏合 |
 | UI 树与 XPath | 布局快照、本地遍历/谓词/Selector 查询、层级/类型/相对路径、JSON 保存/加载、XPath 1.0 |
 | 等待与事件 | 显式等待及截止时间、Toast/UI 事件监听和读取、Toast 文本检查 |
@@ -67,11 +68,6 @@
 
 | 待补功能 | 官方入口/行为 | 当前基础 |
 | --- | --- | --- |
-| 休眠超时设置 | `set_sleep_time()`：确保亮屏，再执行 `power-shell timeout -o <毫秒>` | 已有亮屏/关屏和电源状态 |
-| 恢复休眠超时 | `restore_sleep_time()`：`power-shell timeout -r` | 已有 `raw_shell()` |
-| 锁屏状态读取 | `is_display_locked()`：解析 `ScreenlockService` 的 `screenLocked` | `screen_state()` 当前读取电源状态 |
-| 自动旋转开关 | `set_display_rotation_enabled()` / `setDisplayRotationEnabled(bool)`，API >= 9 | 已有旋转角度设置 |
-| 显示密度读取 | `getDisplayDensity()`，API >= 9 | 已有显示像素尺寸 |
 | 多屏坐标 | `Point.to_dict()` 可携带 `displayId` | 现有 `Point` 包含 x/y |
 | 多屏控件筛选 | `BySelector.inDisplay()` | 已有 Selector、UI 树和指定屏幕尺寸 |
 | 多屏布局/坐标操作链 | 指定屏幕的布局、坐标和操作目标 | 已有 `display_size_for()`；待将显示 ID 贯穿查询及操作 |
@@ -80,14 +76,7 @@
 
 | 待补功能 | 官方入口/行为 | 当前基础 |
 | --- | --- | --- |
-| 当前焦点输入专用路径 | `input_text_on_current_cursor()`：API >= 20，执行 `uitest uiInput text <引用文本>` | 当前 `HmDriver::input_text()` 使用 `(1, 1)` 坐标输入；应优先修正焦点语义并补测试 |
-| XPath 文本输入目标保持 | 点击查询目标后向该目标输入 | 当前 `XPathElement::input_text()` 点击后调用 Driver 默认坐标输入；待接入焦点输入或目标控件输入路径 |
-| 粘贴输入选项 | `InputTextMode.paste()`；携带模式的 RPC 要求 API >= 20 | 已有文本输入和剪贴板 |
-| 追加输入选项 | `InputTextMode.addition()`，API >= 20 | `Element::input_text()` 当前只传文本 |
-| 坐标目标文本输入 | 官方 `input_text(target=tuple, text, mode)` | 已有坐标点击、控件文本输入和原始 RPC |
-| 按键长按 | `press_key(mode='long')` 使用 `uinput -K` | 已有普通按键和组合键 |
-| 按键双击 | `press_key(mode='double')` 使用按下/抬起序列 | 已有普通按键 |
-| 光标移动便利入口 | `move_cursor(direction, times)` | 可组合方向/Home/End 按键 |
+| XPath 文本输入目标保持 | 点击查询目标后向该目标输入 | API >= 20 时已使用当前焦点输入；旧版或 API Level 未知时仍回退到坐标输入，目标保持待补 |
 | 鼠标光标样式读取 | `Mouse.get_pointer_style()`：`uinput -M -q`；API >= 22、系统 >= 6.0.2 | 已有鼠标输入 |
 | 自定义光标图片导出 | 拉取原始光标数据，解析并保存 PNG/JPEG，可指定尺寸 | 已有文件传输；待补图像解析 |
 | 鼠标滚轮速度选项 | `mouseScroll(..., speed=None)` | 已有 Point、方向、步数和组合键 |
@@ -103,10 +92,6 @@
 
 | 待补功能 | 官方入口/行为 | 当前基础 |
 | --- | --- | --- |
-| 应用启动参数 | `start_app(params=...)` | 当前接收 bundle 与 Ability；待设计结构化参数 |
-| 安装附加选项 | `install_app(options=...)` | 当前接收安装包路径；待增加参数数组/选项结构 |
-| 应用存在性查询 | `has_app()` | 已有 `app_info()` |
-| 设备文件存在性查询 | `has_file()` | 已有文件传输与 `raw_shell()` |
 | 区域截图裁剪 | `capture_screen(area=...)` | 已有整屏截图；待补本地图像裁剪 |
 | 截图直接保存到设备 | `capture_screen(in_pc=False)` 的便利入口 | 已有主机截图和原始设备调用 |
 | 控件状态切换便利入口 | `switch_component_status(component, checked)` | 可组合状态读取和点击 |
@@ -114,7 +99,6 @@
 | 窗口存在性断言便利入口 | `check_window_exist()` | 已有 `find_window()`，当前由调用方断言 |
 | 控件属性断言便利入口 | `check_component()` | 已有控件属性和状态读取 |
 | 控件存在性断言便利入口 | `check_component_exist()` | 已有 `exists()` / `wait_for()`，当前由调用方断言 |
-| 托管网络场景会话 | 自动停止上一个场景，停止自定义场景时自动删除配置 | 已有按 ID 的显式启停/删除；托管式便利层待补 |
 
 ## 待补功能：上层服务与识别
 
@@ -143,13 +127,14 @@
 
 ## 验证记录
 
-- 已有自动验证：单元测试、模拟 HDC/RPC 调用测试、文档测试、feature 组合编译、
-  Clippy、Cargo 打包检查和五个 Agent 的字节/哈希核验。
+- 已有自动验证：单元测试、模拟 HDC/RPC、文档测试、feature 组合编译、Clippy、
+  格式检查、Cargo 打包清单和五个 Agent 的字节/哈希核验。
 - 历史真机记录：ARM64、Agent `v1.2.3` 分支；具体设备操作见 `tests/smoke.rs`。
   当前 `v1.2.5` 尚未真机验证，不继承 `v1.2.3` 的验证状态。
 - 待补真机验证：`v1.2.5` 的连接、部署、`localabstract` forward、RPC 与 UI 操作；
-  剪贴板、深浅色、系统时间/时区、字体、网络模拟及不同系统工具版本的输出和参数
-  单位；其余 Agent 分支的真机覆盖。
+  本轮新增的输入模式、显示/电源、应用参数与存在性查询、托管网络和 DeviceLogger；
+  剪贴板、深浅色、系统时间/时区、字体及不同系统工具版本的输出和参数单位；其余
+  Agent 分支的真机覆盖。
 
-本次将来源基线更新至 `26.0.1.105`，并替换 ARM64 新分支 Agent。后续优先补焦点输入
-路径、输入模式、旋转开关、显示密度、休眠超时与锁屏状态；逐项补齐后同步更新此清单。
+本轮将来源基线更新至 `26.0.1.105`，并替换 ARM64 新分支 Agent。自定义光标图片导出、
+完整多屏、图像识别/OCR、Hooks/DFX 暂缓；后续逐项补齐后同步更新此清单。

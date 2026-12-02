@@ -6,11 +6,23 @@
 - 设备与应用管理、文件传输、截图和屏幕操作；
 - Selector、UI 树、XPath、控件交互、窗口和事件监听；
 - 多指、指关节、鼠标、触控笔、触控板和表冠输入；
-- 剪贴板、深浅色模式、时间/时区、字体和网络模拟。
+- 剪贴板、深浅色模式、时间/时区、字体和网络模拟；
+- 焦点输入、按键模式、显示密度/休眠/锁屏、托管网络会话和设备日志。
 
 当前 crate 版本：`1.2.0`。Hypium 对齐版本：`26.0.1.105`，可通过
 `hm_driver_rs::HYPIUM_ALIGNMENT_VERSION` 读取。
 已有功能和待补功能见 [Hypium 对齐记录](docs/hypium-alignment.md)。
+
+## 1.2.0 能力与限制
+
+- 使用 `InputTextMode` 或当前焦点输入时要求 API Level 20 及以上；按键长按/双击使用
+  设备端 `uinput`。
+- `DeviceLogger` 在 `start_log()` 后应调用 `stop_log()` 完成拉取和清理；`close()` 也会
+  停止日志任务，仅释放最后一个句柄不能替代完整清理。
+- 托管网络接口与会显式场景 API 不建议混用；存在性查询依赖设备端 `bm` / `ls` 输出。
+- ARM64 Agent `v1.2.5` 为 `official_reference_only`，本轮新增能力尚未真机验证。
+
+具体示例见 [功能与用法](docs/capabilities.md) 和 [接入与会话指南](docs/usage.md)。
 
 ## 快速开始
 
