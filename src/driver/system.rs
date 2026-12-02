@@ -12,6 +12,21 @@ use serde_json::json;
 use std::collections::BTreeSet;
 use std::path::Path;
 
+/// 当前 Driver 托管网络模拟会话的本地状态。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum ManagedNetworkState {
+    /// 没有由托管接口启动的场景。
+    #[default]
+    Idle,
+    /// 托管接口启动的场景；`custom` 为真时停止后需要删除配置。
+    Active {
+        /// 当前激活的场景 ID。
+        scenario_id: u32,
+        /// 是否为自定义场景配置。
+        custom: bool,
+    },
+}
+
 impl HmDriver {
     /// 设置系统界面为深色或浅色模式。
     ///
@@ -383,6 +398,63 @@ impl HmDriver {
         require_network_success("删除网络模拟场景", &output)
     }
 
+    /// 托管启动已有网络模拟场景。
+    ///
+    /// 启动前会停止当前托管场景，并自动启用网络模拟。显式场景 API 与托管接口混用可能
+    /// 使本地状态与设备状态不一致；托管会话期间应统一使用托管接口。
+    pub async fn start_network_simulation_by_id(&self, scenario_id: u32) -> Result<()> {
+        validate_scenario_id(scenario_id)?;
+        let mut state = self.inner.network_session.lock().await;
+        self.stop_managed_network_locked(&mut state).await?;
+        self.start_network_scenario(scenario_id).await?;
+        *state = ManagedNetworkState::Active {
+            scenario_id,
+            custom: false,
+        };
+        Ok(())
+    }
+
+    /// 托管创建并启动自定义网络模拟场景。
+    ///
+    /// 启动前会停止当前托管场景。自定义场景停止时会自动删除配置；创建或启动失败时
+    /// 不保留旧的激活状态。显式场景 API 与托管接口不应混用。
+    pub async fn start_network_simulation(&self, scenario: NetworkScenario) -> Result<()> {
+        scenario.validate()?;
+        let mut state = self.inner.network_session.lock().await;
+        self.stop_managed_network_locked(&mut state).await?;
+        let scenario_id = self.start_custom_network_scenario(&scenario).await?;
+        *state = ManagedNetworkState::Active {
+            scenario_id,
+            custom: true,
+        };
+        Ok(())
+    }
+
+    /// 停止当前托管网络模拟场景。
+    ///
+    /// 没有激活场景时返回 `true`。自定义场景停止成功后会删除配置；删除失败仍清除
+    /// 本地激活状态并返回错误。停止失败时保留激活状态，以便调用方重试。
+    pub async fn stop_network_simulation(&self) -> Result<bool> {
+        let mut state = self.inner.network_session.lock().await;
+        self.stop_managed_network_locked(&mut state).await
+    }
+
+    async fn stop_managed_network_locked(&self, state: &mut ManagedNetworkState) -> Result<bool> {
+        let ManagedNetworkState::Active {
+            scenario_id,
+            custom,
+        } = *state
+        else {
+            return Ok(true);
+        };
+        self.stop_network_scenario(scenario_id).await?;
+        *state = ManagedNetworkState::Idle;
+        if custom {
+            self.delete_network_scenario(scenario_id).await?;
+        }
+        Ok(true)
+    }
+
     pub(super) async fn ensure_testhelper(&self, capability: &str) -> Result<()> {
         self.ensure_device_command("testhelper", capability).await
     }
@@ -602,6 +674,7 @@ fn parse_network_scenarios(output: &str) -> Result<Vec<NetworkScenarioInfo>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn validates_calendar_time_without_extra_dependency() {
@@ -776,6 +849,36 @@ mod tests {
         let mut driver = HmDriver::with_test_rpc_api_level(rpc, ApiDialect::Modern, api_level);
         Arc::get_mut(&mut driver.inner).unwrap().hdc = hdc;
         (driver, pending)
+    }
+
+    async fn managed_state(driver: &HmDriver) -> ManagedNetworkState {
+        *driver.inner.network_session.lock().await
+    }
+
+    fn custom_payload(scenario: &NetworkScenario) -> String {
+        serde_json::to_string(&json!({
+            "scenarioName": scenario.name,
+            "uplinkBandwidth": scenario.uplink_bandwidth,
+            "downlinkBandwidth": scenario.downlink_bandwidth,
+            "uplinkLatency": scenario.uplink_latency,
+            "downlinkLatency": scenario.downlink_latency,
+            "uplinkDropRate": scenario.uplink_drop_rate,
+            "downlinkDropRate": scenario.downlink_drop_rate,
+        }))
+        .unwrap()
+    }
+
+    fn custom_start_steps(scenario: &NetworkScenario, start_output: &str) -> Vec<Step> {
+        let mut steps = network("-e 1", "Success");
+        steps.extend(network("-p", "1 | Elevator\n"));
+        steps.extend(network(
+            &format!("-a {}", shell_quote(&custom_payload(scenario))),
+            "Success",
+        ));
+        steps.extend(network("-p", "1 | Elevator\n1000 | Custom\n"));
+        steps.extend(network("-e 1", "Success"));
+        steps.extend(network("-s 1000", start_output));
+        steps
     }
 
     #[tokio::test]
@@ -991,6 +1094,221 @@ mod tests {
             driver.start_custom_network_scenario(&scenario).await,
             Err(DriverError::Protocol(_))
         ));
+        assert!(pending.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn managed_network_by_id_enables_starts_and_stops() {
+        let mut steps = network("-e 1", "Success");
+        steps.extend(network("-s 6", "Success"));
+        steps.extend(network("-e 1", "Success"));
+        steps.extend(network("-c 6", "Success"));
+        let (driver, pending) = mock_driver(steps, Some(26)).await;
+
+        driver.start_network_simulation_by_id(6).await.unwrap();
+        assert_eq!(
+            managed_state(&driver).await,
+            ManagedNetworkState::Active {
+                scenario_id: 6,
+                custom: false,
+            }
+        );
+        assert!(driver.stop_network_simulation().await.unwrap());
+        assert_eq!(managed_state(&driver).await, ManagedNetworkState::Idle);
+        assert!(pending.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn managed_network_stop_without_active_scenario_is_noop() {
+        let (driver, pending) = mock_driver(Vec::new(), Some(26)).await;
+        assert!(driver.stop_network_simulation().await.unwrap());
+        assert_eq!(managed_state(&driver).await, ManagedNetworkState::Idle);
+        assert!(pending.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn managed_network_custom_stop_deletes_configuration() {
+        let scenario = NetworkScenario::new("managed", 100, 200, 10, 20, 0.01, 0.02).unwrap();
+        let mut steps = custom_start_steps(&scenario, "Success");
+        steps.extend(network("-e 1", "Success"));
+        steps.extend(network("-c 1000", "Success"));
+        steps.extend(network("-d 1000", "Success"));
+        let (driver, pending) = mock_driver(steps, Some(26)).await;
+
+        driver.start_network_simulation(scenario).await.unwrap();
+        assert_eq!(
+            managed_state(&driver).await,
+            ManagedNetworkState::Active {
+                scenario_id: 1000,
+                custom: true,
+            }
+        );
+        assert!(driver.stop_network_simulation().await.unwrap());
+        assert_eq!(managed_state(&driver).await, ManagedNetworkState::Idle);
+        assert!(pending.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn managed_network_switch_stops_previous_before_starting_next() {
+        let mut steps = network("-e 1", "Success");
+        steps.extend(network("-s 6", "Success"));
+        steps.extend(network("-e 1", "Success"));
+        steps.extend(network("-c 6", "Success"));
+        steps.extend(network("-e 1", "Success"));
+        steps.extend(network("-s 1", "Success"));
+        let (driver, pending) = mock_driver(steps, Some(26)).await;
+
+        driver.start_network_simulation_by_id(6).await.unwrap();
+        driver.start_network_simulation_by_id(1).await.unwrap();
+        assert_eq!(
+            managed_state(&driver).await,
+            ManagedNetworkState::Active {
+                scenario_id: 1,
+                custom: false,
+            }
+        );
+        assert!(pending.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn managed_network_start_failures_leave_idle_state() {
+        let (driver, pending) = mock_driver(network("-e 1", "Failed"), Some(26)).await;
+        assert!(matches!(
+            driver.start_network_simulation_by_id(6).await,
+            Err(DriverError::Protocol(_))
+        ));
+        assert_eq!(managed_state(&driver).await, ManagedNetworkState::Idle);
+        assert!(pending.lock().unwrap().is_empty());
+
+        let mut steps = network("-e 1", "Success");
+        steps.extend(network("-s 6", "Failed"));
+        let (driver, pending) = mock_driver(steps, Some(26)).await;
+        assert!(matches!(
+            driver.start_network_simulation_by_id(6).await,
+            Err(DriverError::Protocol(_))
+        ));
+        assert_eq!(managed_state(&driver).await, ManagedNetworkState::Idle);
+        assert!(pending.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn managed_network_custom_start_failure_keeps_idle_state() {
+        let scenario = NetworkScenario::new("managed", 0, 0, 0, 0, 0.0, 0.0).unwrap();
+        let mut steps = custom_start_steps(&scenario, "Failed");
+        steps.extend(network("-d 1000", "Success"));
+        let (driver, pending) = mock_driver(steps, Some(26)).await;
+
+        assert!(matches!(
+            driver.start_network_simulation(scenario).await,
+            Err(DriverError::Protocol(_))
+        ));
+        assert_eq!(managed_state(&driver).await, ManagedNetworkState::Idle);
+        assert!(pending.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn managed_network_stop_failure_keeps_active_state() {
+        let mut steps = network("-e 1", "Success");
+        steps.extend(network("-s 6", "Success"));
+        steps.extend(network("-e 1", "Success"));
+        steps.extend(network("-c 6", "Failed"));
+        let (driver, pending) = mock_driver(steps, Some(26)).await;
+
+        driver.start_network_simulation_by_id(6).await.unwrap();
+        assert!(matches!(
+            driver.stop_network_simulation().await,
+            Err(DriverError::Protocol(_))
+        ));
+        assert_eq!(
+            managed_state(&driver).await,
+            ManagedNetworkState::Active {
+                scenario_id: 6,
+                custom: false,
+            }
+        );
+        assert!(pending.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn managed_network_delete_failure_clears_active_state() {
+        let scenario = NetworkScenario::new("managed", 0, 0, 0, 0, 0.0, 0.0).unwrap();
+        let mut steps = custom_start_steps(&scenario, "Success");
+        steps.extend(network("-e 1", "Success"));
+        steps.extend(network("-c 1000", "Success"));
+        steps.extend(network("-d 1000", "Failed"));
+        let (driver, pending) = mock_driver(steps, Some(26)).await;
+
+        driver.start_network_simulation(scenario).await.unwrap();
+        assert!(matches!(
+            driver.stop_network_simulation().await,
+            Err(DriverError::Protocol(_))
+        ));
+        assert_eq!(managed_state(&driver).await, ManagedNetworkState::Idle);
+        assert!(driver.stop_network_simulation().await.unwrap());
+        assert!(pending.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn managed_network_switch_stop_failure_keeps_previous_active() {
+        let mut steps = network("-e 1", "Success");
+        steps.extend(network("-s 6", "Success"));
+        steps.extend(network("-e 1", "Success"));
+        steps.extend(network("-c 6", "Failed"));
+        let (driver, pending) = mock_driver(steps, Some(26)).await;
+
+        driver.start_network_simulation_by_id(6).await.unwrap();
+        assert!(matches!(
+            driver.start_network_simulation_by_id(1).await,
+            Err(DriverError::Protocol(_))
+        ));
+        assert_eq!(
+            managed_state(&driver).await,
+            ManagedNetworkState::Active {
+                scenario_id: 6,
+                custom: false,
+            }
+        );
+        assert!(pending.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn managed_network_switch_start_failure_clears_previous_active() {
+        let mut steps = network("-e 1", "Success");
+        steps.extend(network("-s 6", "Success"));
+        steps.extend(network("-e 1", "Success"));
+        steps.extend(network("-c 6", "Success"));
+        steps.extend(network("-e 1", "Failed"));
+        let (driver, pending) = mock_driver(steps, Some(26)).await;
+
+        driver.start_network_simulation_by_id(6).await.unwrap();
+        assert!(matches!(
+            driver.start_network_simulation_by_id(1).await,
+            Err(DriverError::Protocol(_))
+        ));
+        assert_eq!(managed_state(&driver).await, ManagedNetworkState::Idle);
+        assert!(pending.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn managed_network_operations_serialize_on_state_mutex() {
+        let mut steps = network("-e 1", "Success");
+        steps.extend(network("-s 1", "Success"));
+        let (driver, pending) = mock_driver(steps, Some(26)).await;
+        let initial_steps = pending.lock().unwrap().len();
+        let task_driver = driver.clone();
+        let guard = driver.inner.network_session.lock().await;
+        let task = tokio::spawn(async move { task_driver.start_network_simulation_by_id(1).await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(pending.lock().unwrap().len(), initial_steps);
+        drop(guard);
+        task.await.unwrap().unwrap();
+        assert_eq!(
+            managed_state(&driver).await,
+            ManagedNetworkState::Active {
+                scenario_id: 1,
+                custom: false,
+            }
+        );
         assert!(pending.lock().unwrap().is_empty());
     }
 

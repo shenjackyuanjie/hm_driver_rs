@@ -175,6 +175,13 @@ mod tests {
     }
 
     #[test]
+    fn managed_network_methods_are_exposed_by_blocking_facade() {
+        let _ = super::HmDriver::start_network_simulation_by_id;
+        let _ = super::HmDriver::start_network_simulation;
+        let _ = super::HmDriver::stop_network_simulation;
+    }
+
+    #[test]
     fn blocking_wait_condition_runs_outside_tokio_context() {
         let result = wait_until(Duration::from_millis(20), Duration::from_millis(1), || {
             assert!(tokio::runtime::Handle::try_current().is_err());

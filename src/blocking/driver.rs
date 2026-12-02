@@ -815,6 +815,27 @@ impl HmDriver {
         block_on(self.inner.delete_network_scenario(scenario_id))?
     }
 
+    /// 托管启动已有网络模拟场景。
+    ///
+    /// 参数、返回值和设备要求见 [`crate::HmDriver::start_network_simulation_by_id`]。
+    pub fn start_network_simulation_by_id(&self, scenario_id: u32) -> Result<()> {
+        block_on(self.inner.start_network_simulation_by_id(scenario_id))?
+    }
+
+    /// 托管创建并启动自定义网络模拟场景。
+    ///
+    /// 参数、返回值和设备要求见 [`crate::HmDriver::start_network_simulation`]。
+    pub fn start_network_simulation(&self, scenario: NetworkScenario) -> Result<()> {
+        block_on(self.inner.start_network_simulation(scenario))?
+    }
+
+    /// 停止当前托管网络模拟场景。
+    ///
+    /// 参数、返回值和设备要求见 [`crate::HmDriver::stop_network_simulation`]。
+    pub fn stop_network_simulation(&self) -> Result<bool> {
+        block_on(self.inner.stop_network_simulation())?
+    }
+
     /// 等待 UI 连续空闲指定时长，最长等待 `timeout`。
     ///
     /// 参数、返回值和设备要求见 [`crate::HmDriver::wait_for_idle`]。
