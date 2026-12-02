@@ -17,8 +17,24 @@ impl HmDriver {
     ///
     /// 安装由 HDC 处理，使用 [`crate::HdcConfig::transfer_timeout`]；安装或传输失败返回 HDC 错误。
     pub async fn install_app(&self, package: impl AsRef<Path>) -> Result<()> {
-        debug!(target: "hm_driver_rs::app", package = %package.as_ref().display(), "安装应用");
-        self.inner.hdc.install(package.as_ref()).await.map(|_| ())
+        self.install_app_with_options(package, &[]).await
+    }
+
+    /// 通过 `hdc install` 安装主机上的应用包文件，并传递额外选项。
+    ///
+    /// 每个选项作为独立 HDC 参数，顺序为 `install`、选项、包路径；不会经过主机 shell。
+    /// 安装由 HDC 处理，使用 [`crate::HdcConfig::transfer_timeout`]；安装或传输失败返回 HDC 错误。
+    pub async fn install_app_with_options(
+        &self,
+        package: impl AsRef<Path>,
+        options: &[String],
+    ) -> Result<()> {
+        debug!(target: "hm_driver_rs::app", package = %package.as_ref().display(), options = options.len(), "安装应用");
+        self.inner
+            .hdc
+            .install(package.as_ref(), options)
+            .await
+            .map(|_| ())
     }
 
     /// 卸载指定包名的应用。
@@ -34,7 +50,20 @@ impl HmDriver {
     /// Ability 名称规则见 [`validate_ability`]；显式名称非法返回 [`DriverError::InvalidIdentifier`]，
     /// 自动解析未找到主 Ability 返回 [`DriverError::Protocol`]。
     pub async fn start_app(&self, bundle: &AppIdentifier, ability: Option<&str>) -> Result<()> {
-        info!(target: "hm_driver_rs::app", bundle = %bundle.as_str(), ability = ?ability, "启动应用");
+        self.start_app_with_params(bundle, ability, &[]).await
+    }
+
+    /// 启动应用并传递额外 `aa start` 参数。
+    ///
+    /// 每个参数作为独立设备 shell 参数引用，不会经过主机 shell。Ability 名称规则见
+    /// [`validate_ability`]；自动解析未找到主 Ability 返回 [`DriverError::Protocol`]。
+    pub async fn start_app_with_params(
+        &self,
+        bundle: &AppIdentifier,
+        ability: Option<&str>,
+        params: &[String],
+    ) -> Result<()> {
+        info!(target: "hm_driver_rs::app", bundle = %bundle.as_str(), ability = ?ability, params = params.len(), "启动应用");
         let ability = match ability {
             Some(value) => {
                 validate_ability(value)?;
@@ -45,11 +74,12 @@ impl HmDriver {
                 .await?
                 .ok_or_else(|| DriverError::Protocol("应用没有 main ability".into()))?,
         };
-        self.inner
-            .hdc
-            .shell(format!("aa start -a {ability} -b {}", bundle.as_str()))
-            .await
-            .map(|_| ())
+        let mut command = format!("aa start -a {ability} -b {}", bundle.as_str());
+        for param in params {
+            command.push(' ');
+            command.push_str(&shell_quote(param));
+        }
+        self.inner.hdc.shell(command).await.map(|_| ())
     }
 
     /// 使用系统浏览器或默认方式打开 URL。
@@ -100,18 +130,27 @@ impl HmDriver {
     ///
     /// 截取输出中的 JSON 对象；缺少对象返回 [`DriverError::Protocol`]，JSON 格式错误返回 [`DriverError::Json`]。
     pub async fn app_info(&self, bundle: &AppIdentifier) -> Result<Value> {
-        let output = self
-            .inner
-            .hdc
-            .shell(format!("bm dump -n {}", bundle.as_str()))
-            .await?;
-        let Some(start) = output.stdout.find('{') else {
-            return Err(DriverError::Protocol("应用信息不包含 JSON 对象".into()));
+        let output = self.inner.hdc.shell(app_info_command(bundle)).await?;
+        parse_app_info_output(&output.stdout)
+    }
+
+    /// 判断指定包名的应用是否已安装。
+    ///
+    /// 复用 `bm dump -n`；只有输出明确表示 bundle/app 不存在或未安装时返回 `false`。
+    /// 权限、设备离线、JSON 和其他命令错误原样返回。成功输出仍按应用信息 JSON 校验。
+    pub async fn has_app(&self, bundle: &AppIdentifier) -> Result<bool> {
+        let output = match self.inner.hdc.shell(app_info_command(bundle)).await {
+            Ok(output) => output,
+            Err(DriverError::HdcCommand { message, .. }) if is_explicit_missing_app(&message) => {
+                return Ok(false);
+            }
+            Err(error) => return Err(error),
         };
-        let Some(end) = output.stdout.rfind('}') else {
-            return Err(DriverError::Protocol("应用信息 JSON 不完整".into()));
-        };
-        serde_json::from_str(&output.stdout[start..=end]).map_err(DriverError::Json)
+        if is_explicit_missing_app(&format!("{}\n{}", output.stdout, output.stderr)) {
+            return Ok(false);
+        }
+        parse_app_info_output(&output.stdout)?;
+        Ok(true)
     }
 
     /// 解析应用的 Ability 列表。
@@ -192,6 +231,47 @@ fn parse_foreground_apps(output: &str) -> Result<Vec<(AppIdentifier, String)>> {
         }
     }
     Ok(apps)
+}
+
+fn app_info_command(bundle: &AppIdentifier) -> String {
+    format!("bm dump -n {}", bundle.as_str())
+}
+
+fn parse_app_info_output(output: &str) -> Result<Value> {
+    let Some(start) = output.find('{') else {
+        return Err(DriverError::Protocol("应用信息不包含 JSON 对象".into()));
+    };
+    let Some(end) = output.rfind('}') else {
+        return Err(DriverError::Protocol("应用信息 JSON 不完整".into()));
+    };
+    serde_json::from_str(&output[start..=end]).map_err(DriverError::Json)
+}
+
+fn is_explicit_missing_app(output: &str) -> bool {
+    let lower = output.to_ascii_lowercase();
+    let bundle_context = lower.contains("bundle");
+    let app_context = lower.contains("app") || lower.contains("application");
+    let explicit_line = output.lines().any(|line| {
+        matches!(
+            line.trim().to_ascii_lowercase().as_str(),
+            "not found" | "does not exist" | "not installed" | "不存在" | "未安装"
+        )
+    });
+    explicit_line
+        || (bundle_context
+            && (lower.contains("not found")
+                || lower.contains("does not exist")
+                || lower.contains("not exist")
+                || lower.contains("not installed")
+                || lower.contains("cannot find")
+                || lower.contains("could not find")))
+        || (app_context && (lower.contains("not found") || lower.contains("not installed")))
+        || lower.contains("no such bundle")
+        || ((output.contains("不存在") || output.contains("未安装"))
+            && (lower.contains("bundle")
+                || lower.contains("bm dump")
+                || lower.contains("error")
+                || lower.contains("fail")))
 }
 
 /// 单引号包裹 shell 参数，并对参数内的单引号做转义。

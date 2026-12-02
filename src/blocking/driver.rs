@@ -869,6 +869,17 @@ impl HmDriver {
         block_on(self.inner.install_app(package))?
     }
 
+    /// 通过 `hdc install` 安装应用包并传递额外选项。
+    ///
+    /// 参数、返回值和设备要求见 [`crate::HmDriver::install_app_with_options`]。
+    pub fn install_app_with_options(
+        &self,
+        package: impl AsRef<Path>,
+        options: &[String],
+    ) -> Result<()> {
+        block_on(self.inner.install_app_with_options(package, options))?
+    }
+
     /// 卸载指定包名的应用。
     ///
     /// 参数、返回值和设备要求见 [`crate::HmDriver::uninstall_app`]。
@@ -881,6 +892,18 @@ impl HmDriver {
     /// 参数、返回值和设备要求见 [`crate::HmDriver::start_app`]。
     pub fn start_app(&self, bundle: &AppIdentifier, ability: Option<&str>) -> Result<()> {
         block_on(self.inner.start_app(bundle, ability))?
+    }
+
+    /// 启动应用并传递额外 `aa start` 参数。
+    ///
+    /// 参数、返回值和设备要求见 [`crate::HmDriver::start_app_with_params`]。
+    pub fn start_app_with_params(
+        &self,
+        bundle: &AppIdentifier,
+        ability: Option<&str>,
+        params: &[String],
+    ) -> Result<()> {
+        block_on(self.inner.start_app_with_params(bundle, ability, params))?
     }
 
     /// 使用系统浏览器或默认方式打开 URL。
@@ -916,6 +939,13 @@ impl HmDriver {
     /// 参数、返回值和设备要求见 [`crate::HmDriver::app_info`]。
     pub fn app_info(&self, bundle: &AppIdentifier) -> Result<Value> {
         block_on(self.inner.app_info(bundle))?
+    }
+
+    /// 判断指定包名的应用是否已安装。
+    ///
+    /// 参数、返回值和设备要求见 [`crate::HmDriver::has_app`]。
+    pub fn has_app(&self, bundle: &AppIdentifier) -> Result<bool> {
+        block_on(self.inner.has_app(bundle))?
     }
 
     /// 解析应用的 Ability 列表。
@@ -965,6 +995,13 @@ impl HmDriver {
     /// 参数、返回值和设备要求见 [`crate::HmDriver::pull_file`]。
     pub fn pull_file(&self, remote: &str, local: impl AsRef<Path>) -> Result<()> {
         block_on(self.inner.pull_file(remote, local))?
+    }
+
+    /// 判断设备端路径是否存在。
+    ///
+    /// 参数、返回值和设备要求见 [`crate::HmDriver::has_file`]。
+    pub fn has_file(&self, path: &str) -> Result<bool> {
+        block_on(self.inner.has_file(path))?
     }
 
     /// 显式执行设备端 shell。字符串不会交给主机 shell。

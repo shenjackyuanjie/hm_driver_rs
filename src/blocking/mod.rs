@@ -160,6 +160,21 @@ mod tests {
     }
 
     #[test]
+    fn app_parameter_and_existence_methods_are_exposed_by_blocking_facade() {
+        fn compile_methods(
+            driver: &super::HmDriver,
+            bundle: &crate::AppIdentifier,
+            package: &std::path::Path,
+        ) {
+            let _ = driver.install_app_with_options(package, &[]);
+            let _ = driver.start_app_with_params(bundle, None, &[]);
+            let _ = driver.has_app(bundle);
+            let _ = driver.has_file("");
+        }
+        let _ = compile_methods;
+    }
+
+    #[test]
     fn blocking_wait_condition_runs_outside_tokio_context() {
         let result = wait_until(Duration::from_millis(20), Duration::from_millis(1), || {
             assert!(tokio::runtime::Handle::try_current().is_err());

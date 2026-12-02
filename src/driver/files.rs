@@ -4,6 +4,7 @@
 //! 截图使用唯一临时路径，经文件传输返回 JPEG/PNG；自定义转发由调用方显式移除，
 //! 驱动自己的会话转发由生命周期管理。
 
+use super::app::shell_quote;
 use super::{HmDriver, RemoteFileGuard, next_operation_id};
 use crate::hdc::CommandOutput;
 use crate::types::{ForwardEntry, ScreenshotMethod};
@@ -11,6 +12,24 @@ use crate::{DriverError, Result};
 use std::path::Path;
 use tempfile::tempdir;
 use tracing::{debug, trace};
+
+fn is_explicit_missing_file(output: &str) -> bool {
+    output.lines().any(|line| {
+        let line = line.trim();
+        let lower = line.to_ascii_lowercase();
+        let english_missing = lower.contains("no such file")
+            && (lower.starts_with("ls:")
+                || lower.starts_with("error:")
+                || lower.starts_with("stderr:")
+                || lower.starts_with("stdout:")
+                || lower.starts_with("no such file"));
+        english_missing
+            || line == "不存在"
+            || line == "没有那个文件或目录"
+            || ((line.starts_with("ls:") || line.starts_with("error:"))
+                && (line.contains("不存在") || line.contains("没有那个文件或目录")))
+    })
+}
 
 impl HmDriver {
     /// 将本地文件发送到设备端。
@@ -35,6 +54,28 @@ impl HmDriver {
             .receive_file(remote, local.as_ref())
             .await
             .map(|_| ())
+    }
+
+    /// 判断设备端路径是否存在。
+    ///
+    /// 空路径返回 `false`；路径作为单个引用参数传给设备 `ls`。只有明确 `No such file`
+    /// 或“不存在”输出返回 `false`，权限、离线和其他命令错误原样返回。
+    pub async fn has_file(&self, path: &str) -> Result<bool> {
+        let path = path.trim();
+        if path.is_empty() {
+            return Ok(false);
+        }
+        let command = format!("ls {}", shell_quote(path));
+        match self.inner.hdc.shell(command).await {
+            Ok(output) => {
+                let combined = format!("{}\n{}", output.stdout, output.stderr);
+                Ok(!is_explicit_missing_file(&combined))
+            }
+            Err(DriverError::HdcCommand { message, .. }) if is_explicit_missing_file(&message) => {
+                Ok(false)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// 显式执行设备端 shell。字符串不会交给主机 shell。

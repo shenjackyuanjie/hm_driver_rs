@@ -103,13 +103,14 @@ impl HdcRunner {
         .await
     }
 
-    pub async fn install(&self, package: &Path) -> Result<CommandOutput> {
-        debug!(target: "hm_driver_rs::hdc::commands", package = %package.display(), "安装");
-        self.run(
-            [OsString::from("install"), package.as_os_str().to_owned()],
-            self.inner.config.transfer_timeout,
-        )
-        .await
+    pub async fn install(&self, package: &Path, options: &[String]) -> Result<CommandOutput> {
+        debug!(target: "hm_driver_rs::hdc::commands", package = %package.display(), options = options.len(), "安装");
+        let mut arguments = Vec::with_capacity(options.len() + 2);
+        arguments.push(OsString::from("install"));
+        arguments.extend(options.iter().map(|option| OsString::from(option.as_str())));
+        arguments.push(package.as_os_str().to_owned());
+        self.run(arguments, self.inner.config.transfer_timeout)
+            .await
     }
 
     pub async fn uninstall(&self, bundle: &str) -> Result<CommandOutput> {

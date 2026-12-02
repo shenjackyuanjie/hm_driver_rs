@@ -8,15 +8,88 @@ use super::app::{parse_ability_infos, select_main_ability, shell_quote};
 use super::device::{parse_screen_state, parse_wlan_ip, should_toggle_for_screen_off};
 use super::session::{extract_four_part_version, singleness_pids};
 use super::*;
+use crate::hdc::{CommandOutput, HdcRunner};
 use crate::rpc::ApiDialect;
-use crate::types::{Position, ScreenState};
+use crate::types::{AppIdentifier, Position, ScreenState};
 use crate::{DriverError, Gesture, GesturePath, NormalizedPoint};
 use serde_json::json;
-use std::sync::Arc;
+use std::collections::VecDeque;
+use std::path::Path;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 use tokio::sync::Mutex as TokioMutex;
+
+struct HdcStep {
+    arguments: Vec<String>,
+    result: crate::Result<CommandOutput>,
+}
+
+fn shell_step(command: &str, stdout: &str) -> HdcStep {
+    HdcStep {
+        arguments: vec!["shell".into(), command.into()],
+        result: Ok(CommandOutput {
+            stdout: stdout.into(),
+            stderr: String::new(),
+            status: 0,
+        }),
+    }
+}
+
+fn shell_error_step(command: &str, message: &str) -> HdcStep {
+    HdcStep {
+        arguments: vec!["shell".into(), command.into()],
+        result: Err(DriverError::HdcCommand {
+            code: Some(1),
+            message: message.into(),
+        }),
+    }
+}
+
+fn install_step(options: &[&str], package: &str) -> HdcStep {
+    let mut arguments = vec!["install".to_owned()];
+    arguments.extend(options.iter().map(|option| (*option).to_owned()));
+    arguments.push(package.to_owned());
+    HdcStep {
+        arguments,
+        result: Ok(CommandOutput {
+            stdout: String::new(),
+            stderr: String::new(),
+            status: 0,
+        }),
+    }
+}
+
+async fn mock_hdc_driver(steps: Vec<HdcStep>) -> (HmDriver, Arc<StdMutex<VecDeque<HdcStep>>>) {
+    let pending = Arc::new(StdMutex::new(VecDeque::from(steps)));
+    let handler_pending = pending.clone();
+    let hdc = HdcRunner::with_test_handler(move |arguments| {
+        let arguments: Vec<_> = arguments
+            .iter()
+            .map(|argument| argument.to_string_lossy().into_owned())
+            .collect();
+        let expected = handler_pending
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("非预期 HDC 调用");
+        assert_eq!(arguments, expected.arguments);
+        expected.result
+    });
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let rpc = RpcClient::connect(
+        listener.local_addr().unwrap().port(),
+        Duration::from_secs(1),
+        Duration::from_secs(1),
+        4096,
+    )
+    .await
+    .unwrap();
+    let mut driver = HmDriver::with_test_rpc(rpc, ApiDialect::Modern);
+    driver.with_test_hdc(hdc);
+    (driver, pending)
+}
 
 #[test]
 fn extracts_one_strict_four_part_version() {
@@ -278,6 +351,145 @@ fn quotes_device_shell_url_as_one_argument() {
         shell_quote("https://example.com/a'b"),
         "'https://example.com/a'\\''b'"
     );
+}
+
+#[tokio::test]
+async fn start_app_delegates_empty_params_and_quotes_each_param_in_order() {
+    let bundle = AppIdentifier::new("com.example.app").unwrap();
+    let (driver, pending) = mock_hdc_driver(vec![
+        shell_step("aa start -a EntryAbility -b com.example.app", ""),
+        shell_step(
+            "aa start -a EntryAbility -b com.example.app '--flag' 'value with spaces' 'quote'\\''value'",
+            "",
+        ),
+    ])
+    .await;
+
+    driver
+        .start_app(&bundle, Some("EntryAbility"))
+        .await
+        .unwrap();
+    driver
+        .start_app_with_params(
+            &bundle,
+            Some("EntryAbility"),
+            &[
+                "--flag".into(),
+                "value with spaces".into(),
+                "quote'value".into(),
+            ],
+        )
+        .await
+        .unwrap();
+    assert!(pending.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn install_app_delegates_empty_options_and_preserves_option_order() {
+    let package = Path::new("C:/Apps/test app.hap");
+    let (driver, pending) = mock_hdc_driver(vec![
+        install_step(&[], "C:/Apps/test app.hap"),
+        install_step(&["-r", "--foo=bar baz"], "C:/Apps/test app.hap"),
+    ])
+    .await;
+
+    driver.install_app(package).await.unwrap();
+    driver
+        .install_app_with_options(package, &["-r".into(), "--foo=bar baz".into()])
+        .await
+        .unwrap();
+    assert!(pending.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn has_app_uses_conservative_missing_markers_and_propagates_errors() {
+    let bundle = AppIdentifier::new("com.example.app").unwrap();
+    let missing = AppIdentifier::new("com.example.missing").unwrap();
+    let absent = AppIdentifier::new("com.example.absent").unwrap();
+    let denied = AppIdentifier::new("com.example.denied").unwrap();
+    let invalid = AppIdentifier::new("com.example.invalid").unwrap();
+    let (driver, pending) = mock_hdc_driver(vec![
+        shell_step(
+            "bm dump -n com.example.app",
+            "{\"name\":\"com.example.app\"}",
+        ),
+        shell_error_step(
+            "bm dump -n com.example.missing",
+            "stderr: Error: bundle name com.example.missing is not exist",
+        ),
+        shell_step("bm dump -n com.example.absent", "not installed"),
+        shell_error_step(
+            "bm dump -n com.example.denied",
+            "stderr: bm dump: Permission denied",
+        ),
+        shell_step("bm dump -n com.example.invalid", "not json"),
+    ])
+    .await;
+
+    assert!(driver.has_app(&bundle).await.unwrap());
+    assert!(!driver.has_app(&missing).await.unwrap());
+    assert!(!driver.has_app(&absent).await.unwrap());
+    assert!(matches!(
+        driver.has_app(&denied).await,
+        Err(DriverError::HdcCommand { .. })
+    ));
+    assert!(matches!(
+        driver.has_app(&invalid).await,
+        Err(DriverError::Protocol(_))
+    ));
+    assert!(pending.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn has_file_quotes_paths_and_only_maps_explicit_missing_output_to_false() {
+    let (driver, pending) = mock_hdc_driver(vec![
+        shell_step("ls '/data/local/tmp/a b'\\''c.txt'", ""),
+        shell_step(
+            "ls '/data/local/tmp/No such file.txt'",
+            "/data/local/tmp/No such file.txt\n",
+        ),
+        shell_error_step(
+            "ls '/data/local/tmp/missing.txt'",
+            "stderr: ls: '/data/local/tmp/missing.txt': No such file or directory",
+        ),
+        shell_step(
+            "ls '/data/local/tmp/不存在.txt'",
+            "/data/local/tmp/不存在.txt\n",
+        ),
+        shell_step("ls '/data/local/tmp/missing-cn.txt'", "ls: 不存在"),
+        shell_error_step(
+            "ls '/data/local/tmp/secret.txt'",
+            "stderr: ls: '/data/local/tmp/secret.txt': Permission denied",
+        ),
+    ])
+    .await;
+
+    assert!(!driver.has_file("   ").await.unwrap());
+    assert!(driver.has_file("/data/local/tmp/a b'c.txt").await.unwrap());
+    assert!(
+        driver
+            .has_file("/data/local/tmp/No such file.txt")
+            .await
+            .unwrap()
+    );
+    assert!(
+        !driver
+            .has_file("/data/local/tmp/missing.txt")
+            .await
+            .unwrap()
+    );
+    assert!(driver.has_file("/data/local/tmp/不存在.txt").await.unwrap());
+    assert!(
+        !driver
+            .has_file("/data/local/tmp/missing-cn.txt")
+            .await
+            .unwrap()
+    );
+    assert!(matches!(
+        driver.has_file("/data/local/tmp/secret.txt").await,
+        Err(DriverError::HdcCommand { .. })
+    ));
+    assert!(pending.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
