@@ -1,18 +1,21 @@
 # UITest Agent 资源
 
 本目录中的五个动态库与官方
-`devecotesting-hypium-26.0.0.500.zip` 软件包内的
-`xdevice_devicetest-26.0.0.500-py3-none-any.whl` 逐字节一致，其 wheel 内原始目录为
+`devecotesting-hypium-26.0.1.105.zip` 软件包内的
+`xdevice_devicetest-26.0.1.105-py3-none-any.whl` 逐字节一致，其 wheel 内原始目录为
 `devicetest/res/prototype/native/`。
 
-文件大小和 SHA-256 摘要固定记录在 [`agents.json`](agents.json)。2026-10-07 对本地
-官方新包进行复核：五个 Agent 的名称、大小、SHA-256 和内容均与此前的 `26.0.0.400`
-一致，因此本次只更新来源清单，不替换二进制，也不调整 Agent 选择或 transport 规则。
+文件大小和 SHA-256 摘要固定记录在 [`agents.json`](agents.json)。2026-12-02 对本地
+官方新包进行复核：`v1.1.3`、`v1.1.5`、`v1.1.12` 和 x86_64 `v1.1.12` 与
+`26.0.0.500` 逐字节一致；ARM64 新分支 Agent 由 `v1.2.3` 更新为 `v1.2.5`，大小为
+592053，SHA-256 为
+`c721402548a90fd7e77b36ffec6127068e3a5ec887bafd7e91bed34c3bc1d2f6`。
+`v1.2.5` 尚未真机验证，compatibility 保持 `official_reference_only`。
 
 用于复核的包摘要：
 
-- ZIP SHA-256：`1c66fb288a291e3cd1743a4bf82708752bcef58c230748088194182f304a097f`
-- XDevice DeviceTest wheel SHA-256：`810b2d33bb86a6fe91c5f24fe9bc33cc3937e3af84ce1d760e3257bb648f9c06`
+- ZIP SHA-256：`8a64ce9d59245ca17c8106b1cebfb44a3653b3a67209861447ad988b7442107f`
+- XDevice DeviceTest wheel SHA-256：`90db477af0406f633d14961ea5db0490ebb0e2bc5f1198d09c54784d604706a1`
 
 官方 ZIP、wheel 与 Python 源码仅供本地分析，不纳入 Git 或 Cargo 发布包。
 仓库根目录中的下载包和 `.local-analysis/` 已加入 `.gitignore`。

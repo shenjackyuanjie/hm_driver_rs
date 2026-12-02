@@ -1,6 +1,6 @@
 # Hypium 对齐记录
 
-对齐版本：`26.0.0.500`。核查日期：2026-10-08。
+对齐版本：`26.0.1.105`。核查日期：2026-12-02。
 
 公开常量 `hm_driver_rs::HYPIUM_ALIGNMENT_VERSION` 保存当前对齐版本。
 `AgentCatalog::load()` 使用它校验 `assets/agents.json` 的 ZIP 和 wheel 来源字段。
@@ -10,15 +10,18 @@
 
 ## 核查来源
 
-依据本地官方 `devecotesting-hypium-26.0.0.500.zip` 中的 Python OHOS 设备/UI API：
+依据本地官方 `devecotesting-hypium-26.0.1.105.zip` 中的 Python OHOS 设备/UI API：
 
-- `hypium-26.0.0.500.zip/CHANGELOG.txt`：七类新增能力。
-- `hypium-26.0.0.500-py3-none-any.whl`：`action/device/uidriver.py` 的 111 个
-  公开入口，以及 `uidriver/ohos/uidriver.py`、`arkuidriver.py`、`by.py`、
-  `uicomponent.py`、`uiwindow.py`、`model/basic_data_type.py`。
+- `hypium-26.0.1.105.zip/CHANGELOG.txt`：包内最新条目仍为 `26.0.0.500`，
+  未提供 `26.0.1.105` 专门条目。
+- `hypium-26.0.1.105-py3-none-any.whl`：按当前统计口径，
+  `action/device/uidriver.py` 有 114 个公开入口；既有功能清单的逐项行为核查仍以
+  `.500` 为基础，`.105` 的入口差异待后续逐项审计。同时还检查
+  `uidriver/ohos/uidriver.py`、`arkuidriver.py`、`by.py`、`uicomponent.py`、
+  `uiwindow.py`、`model/basic_data_type.py`。
 - OHOS 辅助模块：`clipboard.py`、`time_locale.py`、`system.py`、
   `font_manager.py`、`netcopilot.py`、`mouse.py`。
-- `xdevice_devicetest-26.0.0.500-py3-none-any.whl`：五个 UITest Agent。
+- `xdevice_devicetest-26.0.1.105-py3-none-any.whl`：五个 UITest Agent。
 
 对照公开入口、底层命令/RPC、参数和生命周期，按下列功能清单记录当前实现。
 官方 ZIP、wheel 和 Python 源码作为本地分析材料保存。
@@ -28,7 +31,7 @@
 | 功能 | Rust 接口与行为 |
 | --- | --- |
 | 设备发现与连接 | `discover_devices()`、`HmDriverBuilder::connect()`；选择设备、探测架构/UITest、推送 Agent、HDC forward、创建 RPC Driver |
-| Agent 资源 | 五个 Agent 的内容、大小和 SHA-256 与 `.500` 官方包一致；按架构/版本选择，支持内嵌资源与外部目录 |
+| Agent 资源 | 前四个 Agent 与 `.500` 官方包一致；ARM64 新分支更新为 `v1.2.5`，大小和 SHA-256 与 `.105` 官方包一致；按架构/版本选择，支持内嵌资源与外部目录 |
 | 会话恢复与清理 | `recover()`、`close()`、远端引用清理；Element/Window 按代际重新定位 |
 | 设备与屏幕信息 | `device_info()`、`display_size()`、`display_size_for()`、`display_rotation()`、`wlan_ip()`；指定显示尺寸要求 API >= 18 |
 | 电源与解锁 | `screen_on()`、`screen_off()`、`toggle_screen_power()`、`screen_state()`、`unlock()` |
@@ -142,9 +145,11 @@
 
 - 已有自动验证：单元测试、模拟 HDC/RPC 调用测试、文档测试、feature 组合编译、
   Clippy、Cargo 打包检查和五个 Agent 的字节/哈希核验。
-- 已有真机记录：ARM64、Agent `v1.2.3` 分支；具体设备操作见 `tests/smoke.rs`。
-- 待补真机验证：剪贴板、深浅色、系统时间/时区、字体、网络模拟及不同系统工具
-  版本的输出和参数单位；其余 Agent 分支的真机覆盖。
+- 历史真机记录：ARM64、Agent `v1.2.3` 分支；具体设备操作见 `tests/smoke.rs`。
+  当前 `v1.2.5` 尚未真机验证，不继承 `v1.2.3` 的验证状态。
+- 待补真机验证：`v1.2.5` 的连接、部署、`localabstract` forward、RPC 与 UI 操作；
+  剪贴板、深浅色、系统时间/时区、字体、网络模拟及不同系统工具版本的输出和参数
+  单位；其余 Agent 分支的真机覆盖。
 
-本次新增版本常量、来源一致性校验及对齐记录。后续优先补焦点输入路径、输入模式、
-旋转开关、显示密度、休眠超时与锁屏状态；逐项补齐后同步更新此清单。
+本次将来源基线更新至 `26.0.1.105`，并替换 ARM64 新分支 Agent。后续优先补焦点输入
+路径、输入模式、旋转开关、显示密度、休眠超时与锁屏状态；逐项补齐后同步更新此清单。

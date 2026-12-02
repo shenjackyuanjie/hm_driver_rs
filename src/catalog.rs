@@ -71,7 +71,7 @@ mod tests {
     #[test]
     fn catalog_pins_official_files() {
         let catalog = AgentCatalog::load().unwrap();
-        assert_eq!(HYPIUM_ALIGNMENT_VERSION, "26.0.0.500");
+        assert_eq!(HYPIUM_ALIGNMENT_VERSION, "26.0.1.105");
         assert_eq!(
             catalog.source_package,
             format!("devecotesting-hypium-{HYPIUM_ALIGNMENT_VERSION}.zip")
@@ -102,9 +102,9 @@ mod tests {
                 "b7aee90fa38ea2ee79b2b91a2add750e27a3e0bb7c3e0dcea0e837a99c9d7563",
             ),
             (
-                "uitest_agent_v1.2.3.so",
-                600_246,
-                "5dfbaca7e274a85bece8f225148ceb759b94d7319b956b9a7ea40d37944e4a9b",
+                "uitest_agent_v1.2.5.so",
+                592_053,
+                "c721402548a90fd7e77b36ffec6127068e3a5ec887bafd7e91bed34c3bc1d2f6",
             ),
         ];
         for (name, size, sha256) in pinned {

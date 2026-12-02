@@ -53,9 +53,9 @@
 /// 已有功能和待补功能逐项记录在 crate 文档的「Hypium 对齐记录」中。
 ///
 /// ```
-/// assert_eq!(hm_driver_rs::HYPIUM_ALIGNMENT_VERSION, "26.0.0.500");
+/// assert_eq!(hm_driver_rs::HYPIUM_ALIGNMENT_VERSION, "26.0.1.105");
 /// ```
-pub const HYPIUM_ALIGNMENT_VERSION: &str = "26.0.0.500";
+pub const HYPIUM_ALIGNMENT_VERSION: &str = "26.0.1.105";
 
 mod agent;
 mod catalog;

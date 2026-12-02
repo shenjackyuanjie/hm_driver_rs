@@ -46,23 +46,24 @@ Agent 接入可用 `cargo +1.88.0 test --no-default-features` 验证。
 低 API Level、自定义网络场景启动失败后的清理，以及字体临时文件清理；不修改真机。
 可单独执行 `cargo test --all-features driver::system::tests`。
 
-仓库还提供一个默认忽略的真机冒烟测试。它固定验证 ARM64、UITest Agent `v1.2.3`，
+仓库还提供一个默认忽略的真机冒烟测试。它固定验证 ARM64、UITest Agent `v1.2.5`，
 会读取设备状态和 Ability，执行截图、按键、滑动、多指轨迹、UI 树、XPath 和 Selector
-操作；测试设备需要安装 `com.chinadaily.har`，并包含 `EntryAbility`。
+操作；测试设备需要安装 `com.chinadaily.har`，并包含 `EntryAbility`。`v1.2.5` 当前
+仅完成包内字节/哈希与主机侧测试，尚未完成真机验证，不继承 `v1.2.3` 的验证状态。
 
 PowerShell：
 
 ```powershell
 $env:HM_DRIVER_SMOKE = "1"
 $env:HM_DRIVER_DEVICE = "<设备序列号>"
-cargo test --test smoke arm64_v123_smoke -- --ignored --nocapture
+cargo test --test smoke arm64_v125_smoke -- --ignored --nocapture
 ```
 
 类 Unix shell：
 
 ```sh
 HM_DRIVER_SMOKE=1 HM_DRIVER_DEVICE=<设备序列号> \
-  cargo test --test smoke arm64_v123_smoke -- --ignored --nocapture
+  cargo test --test smoke arm64_v125_smoke -- --ignored --nocapture
 ```
 
 真机测试会改变屏幕和前台界面。测试代码不会输出或持久化设备序列号。

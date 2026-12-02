@@ -127,12 +127,12 @@ impl AgentResolver {
     ///
     /// 该方法只解析配置，不读取或部署二进制。未知架构返回
     /// [`DriverError::UnsupportedArchitecture`]，非法版本返回 [`DriverError::InvalidUitestVersion`]。
-    /// `x86_64` 使用 `1.1.12`；ARM64 根据四段版本边界选择 `1.1.3`、`1.1.5`、`1.1.12` 或 `1.2.3`。
+    /// `x86_64` 使用 `1.1.12`；ARM64 根据四段版本边界选择 `1.1.3`、`1.1.5`、`1.1.12` 或 `1.2.5`。
     ///
     /// ```
     /// use hm_driver_rs::AgentResolver;
     /// let profile = AgentResolver::new()?.resolve("aarch64", "6.0.2.2")?;
-    /// assert_eq!(profile.version, "1.2.3");
+    /// assert_eq!(profile.version, "1.2.5");
     /// # Ok::<(), hm_driver_rs::DriverError>(())
     /// ```
     pub fn resolve(&self, architecture: &str, version: &str) -> Result<AgentProfile> {
@@ -144,7 +144,7 @@ impl AgentResolver {
             return Ok(profile);
         }
         let agent_version = if version > UitestVersion([6, 0, 2, 1]) {
-            "1.2.3"
+            "1.2.5"
         } else if version > UitestVersion([5, 1, 1, 3]) {
             "1.1.12"
         } else if version > UitestVersion([5, 1, 1, 2]) {
@@ -275,7 +275,7 @@ fn embedded_bytes(file_name: &str) -> Option<&'static [u8]> {
         "uitest_agent_v1.1.12.x86_64_so" => Some(include_bytes!(
             "../assets/agents/uitest_agent_v1.1.12.x86_64_so"
         )),
-        "uitest_agent_v1.2.3.so" => Some(include_bytes!("../assets/agents/uitest_agent_v1.2.3.so")),
+        "uitest_agent_v1.2.5.so" => Some(include_bytes!("../assets/agents/uitest_agent_v1.2.5.so")),
         _ => None,
     }
 }
@@ -289,7 +289,7 @@ mod tests {
         let resolver = AgentResolver::new().unwrap();
         assert_eq!(
             resolver.resolve("arm64-v8a", "6.0.2.2").unwrap().version,
-            "1.2.3"
+            "1.2.5"
         );
         assert_eq!(
             resolver.resolve("arm64-v8a", "6.0.2.1").unwrap().version,
