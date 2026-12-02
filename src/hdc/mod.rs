@@ -95,6 +95,42 @@ pub struct CommandOutput {
     pub status: i32,
 }
 
+/// 探测类命令的原始结果。
+///
+/// 与 [`CommandOutput`] 的区别是不按退出码或失败文本提前转成错误：调用方自行决定
+/// 「命令失败」「输出含失败词」还是「内容有效」，用于存在性查询等需要完整诊断的场景。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ProbeOutput {
+    /// 进程退出码；Windows 与信号终止时可能为 `None`。
+    pub(crate) code: Option<i32>,
+    /// 命令的标准输出。
+    pub(crate) stdout: String,
+    /// 命令的错误输出。
+    pub(crate) stderr: String,
+}
+
+impl ProbeOutput {
+    /// 退出码是否为 0。
+    pub(crate) fn succeeded(&self) -> bool {
+        self.code == Some(0)
+    }
+
+    /// 按本次退出码构造 HDC 命令错误，诊断文本保留 stdout 与 stderr。
+    pub(crate) fn command_error(&self) -> DriverError {
+        DriverError::HdcCommand {
+            code: self.code,
+            message: command_failure_message(&self.stdout, &self.stderr),
+        }
+    }
+}
+
+/// 分类前的执行结果。
+struct ExecutedOutput {
+    output: CommandOutput,
+    success: bool,
+    code: Option<i32>,
+}
+
 #[derive(Clone)]
 pub(crate) struct HdcRunner {
     inner: Arc<HdcRunnerInner>,
@@ -172,7 +208,8 @@ pub(crate) struct LongHdcProcess {
 impl LongHdcProcess {
     pub(crate) fn try_wait(&mut self) -> std::io::Result<Option<i32>> {
         let status = self.inner.try_wait()?;
-        if status.is_some() {
+        // 组长退出不等于进程组消失：组内仍有存活成员时不能标记为已清理。
+        if status.is_some() && !self.inner.group_alive()? {
             self.killed = true;
         }
         Ok(status)
@@ -314,12 +351,13 @@ impl LongProcessBackend for TokioLongProcess {
     }
 
     fn signal(&mut self, signal: ProcessSignal) -> std::io::Result<()> {
-        if self.child.try_wait()?.is_some() {
-            return Ok(());
-        }
-        let pid = self.pid;
         #[cfg(windows)]
         {
+            // Windows 用 taskkill /T 结束整棵进程树；组长已退出时无需再处理。
+            if self.child.try_wait()?.is_some() {
+                return Ok(());
+            }
+            let pid = self.pid;
             let _ = signal;
             let status = std::process::Command::new("taskkill")
                 .args(["/PID", &pid.to_string(), "/T", "/F"])
@@ -332,6 +370,12 @@ impl LongProcessBackend for TokioLongProcess {
         }
         #[cfg(unix)]
         {
+            // 组长退出后进程组仍可能留有后代，必须继续向整个进程组发信号；
+            // 只有组内已无存活成员时才提前返回成功。
+            let pid = self.pid;
+            if !process_group_alive(pid) {
+                return Ok(());
+            }
             let signal_name = match signal {
                 ProcessSignal::Term => "TERM",
                 ProcessSignal::Kill => "KILL",
@@ -341,7 +385,8 @@ impl LongProcessBackend for TokioLongProcess {
                 .arg("--")
                 .arg(format!("-{pid}"))
                 .status()?;
-            if status.success() {
+            // 检查组消失时组的最后一名成员可能已经退出，此时发送失败等同清理完成。
+            if status.success() || !process_group_alive(pid) {
                 Ok(())
             } else {
                 Err(std::io::Error::other(format!(
@@ -651,15 +696,6 @@ impl HdcRunner {
             .await
     }
 
-    /// 执行查询类命令：只按退出码判定成败，不把输出中的失败文本当作命令失败。
-    async fn run_query<I, S>(&self, arguments: I, duration: Duration) -> Result<CommandOutput>
-    where
-        I: IntoIterator<Item = S>,
-        S: AsRef<std::ffi::OsStr>,
-    {
-        self.run_with_policy(arguments, duration, None, false).await
-    }
-
     async fn run_with_policy<I, S>(
         &self,
         arguments: I,
@@ -667,6 +703,22 @@ impl HdcRunner {
         data_prefix: Option<&str>,
         detect_markers: bool,
     ) -> Result<CommandOutput>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<std::ffi::OsStr>,
+    {
+        let executed = self.execute(arguments, duration).await?;
+        classify_output(
+            executed.output,
+            data_prefix,
+            detect_markers,
+            executed.success,
+            executed.code,
+        )
+    }
+
+    /// 执行命令并保留分类前的诊断信息：退出码、成功标志与已脱敏输出。
+    async fn execute<I, S>(&self, arguments: I, duration: Duration) -> Result<ExecutedOutput>
     where
         I: IntoIterator<Item = S>,
         S: AsRef<std::ffi::OsStr>,
@@ -679,25 +731,20 @@ impl HdcRunner {
         if let Some(handler) = &self.inner.async_handler {
             let output = handler(arguments).await?;
             let status = output.status;
-            return classify_output(
+            return Ok(ExecutedOutput {
                 output,
-                data_prefix,
-                detect_markers,
-                status == 0,
-                Some(status),
-            );
+                success: status == 0,
+                code: Some(status),
+            });
         }
         #[cfg(test)]
         if let Some(handler) = &self.inner.handler {
-            return handler(&arguments).and_then(|output| {
-                let status = output.status;
-                classify_output(
-                    output,
-                    data_prefix,
-                    detect_markers,
-                    status == 0,
-                    Some(status),
-                )
+            let output = handler(&arguments)?;
+            let status = output.status;
+            return Ok(ExecutedOutput {
+                output,
+                success: status == 0,
+                code: Some(status),
             });
         }
         let mut command = Command::new(&self.inner.executable);
@@ -729,20 +776,23 @@ impl HdcRunner {
             stderr: self.redact(String::from_utf8_lossy(&result.stderr).into_owned()),
             status: result.status.code().unwrap_or_default(),
         };
-        classify_output(
+        Ok(ExecutedOutput {
             output,
-            data_prefix,
-            detect_markers,
-            result.status.success(),
-            result.status.code(),
-        )
+            success: result.status.success(),
+            code: result.status.code(),
+        })
     }
 
     fn redact(&self, value: String) -> String {
-        match &self.inner.serial {
-            Some(serial) => value.replace(serial.expose_secret(), "<redacted>"),
-            None => value,
-        }
+        redact_serial(self.inner.serial.as_ref(), &value)
+    }
+}
+
+/// 把文本中出现的设备序列号原文替换为脱敏占位符；未绑定序列号时原样返回。
+pub(crate) fn redact_serial(serial: Option<&DeviceSerial>, value: &str) -> String {
+    match serial {
+        Some(serial) => value.replace(serial.expose_secret(), "<redacted>"),
+        None => value.to_owned(),
     }
 }
 
@@ -769,10 +819,11 @@ fn classify_output(
     Ok(output)
 }
 
-/// 生成可写入日志的命令行描述：设备序列号与 -t 后的参数一律脱敏。
+/// 生成可写入日志的命令行描述：设备序列号、-t 后的参数与文件路径一律脱敏。
 ///
 /// 复用 DeviceSerial 的脱敏思路：命令行参数里出现序列号原文时替换为占位符，
 /// 同时掩盖以 -t / --target 传入的目标标识，不依赖序列号是否已绑定。
+/// 文件传输与安装的路径操作数替换为 `<path>`，日志不会写出主机或设备路径。
 fn describe_command(
     executable: &std::path::Path,
     arguments: &[OsString],
@@ -780,7 +831,7 @@ fn describe_command(
 ) -> String {
     let mut parts = vec![executable.display().to_string()];
     let mut redact_next = false;
-    for argument in arguments {
+    for (index, argument) in arguments.iter().enumerate() {
         if redact_next {
             parts.push("<redacted>".into());
             redact_next = false;
@@ -792,14 +843,31 @@ fn describe_command(
             redact_next = true;
             continue;
         }
+        if is_path_operand(arguments, index) {
+            parts.push("<path>".into());
+            continue;
+        }
         // 参数内部出现序列号原文时同样脱敏，例如透传给设备 shell 的命令文本。
-        let text = match serial {
-            Some(serial) => text.replace(serial.expose_secret(), "<redacted>"),
-            None => text,
-        };
-        parts.push(text);
+        parts.push(redact_serial(serial, &text));
     }
     parts.join(" ")
+}
+
+/// 判断某个 HDC 参数是否为文件传输或安装的路径操作数。
+///
+/// 只识别驱动自己构造的命令形状：`file send|recv <local> <remote>` 与
+/// `install [选项...] <包路径>`。其他子命令原样输出，避免误伤普通参数。
+fn is_path_operand(arguments: &[OsString], index: usize) -> bool {
+    match arguments.first().and_then(|argument| argument.to_str()) {
+        Some("file") => {
+            matches!(
+                arguments.get(1).and_then(|argument| argument.to_str()),
+                Some("send") | Some("recv")
+            ) && index >= 2
+        }
+        Some("install") => index > 0 && index + 1 == arguments.len(),
+        _ => false,
+    }
 }
 
 /// 组长退出后轮询进程组是否消失的间隔。
@@ -821,6 +889,27 @@ fn contains_failure_marker(value: &str) -> bool {
             || line.contains("msg:error:")
             || line.contains("failed to install")
     })
+}
+
+/// 判断输出是否为一条明确的命令失败诊断（即使退出码为 0）。
+///
+/// 探测类查询可能在退出码为 0 时仍拿到设备侧错误：HDC 失败标记、设备离线、连接失败
+/// 与权限拒绝。命中时调用方应保留 [`DriverError::HdcCommand`]，而不是把诊断当成有效
+/// 结果或「目标不存在」。只应传入诊断文本（stderr 或纯错误回显），不要传入回显数据，
+/// 路径类文本可能恰好包含同名单词。
+pub(crate) fn contains_clear_hdc_failure(value: &str) -> bool {
+    contains_failure_marker(value)
+        || value.lines().any(|line| {
+            let lower = line.trim().to_ascii_lowercase();
+            lower.starts_with("failed:")
+                || lower.contains("failed to ")
+                || lower.contains("connect failed")
+                || lower.contains("device offline")
+                || lower.contains("no devices")
+                || matches!(lower.as_str(), "permission denied" | "access denied")
+                || lower.ends_with(": permission denied")
+                || lower.ends_with(": access denied")
+        })
 }
 
 fn command_failure_message(stdout: &str, stderr: &str) -> String {
@@ -887,6 +976,37 @@ mod tests {
     }
 
     #[test]
+    fn command_log_hides_device_serial_and_transfer_paths() {
+        let serial = DeviceSerial::new("SERIAL-9F2C");
+        let arguments: Vec<OsString> = [
+            "file",
+            "send",
+            "C:/Users/alice/SERIAL-9F2C/app.hap",
+            "/data/local/tmp/SERIAL-9F2C/app.hap",
+        ]
+        .into_iter()
+        .map(OsString::from)
+        .collect();
+        let text = describe_command(std::path::Path::new("hdc"), &arguments, Some(&serial));
+        assert_eq!(text, "hdc file send <path> <path>");
+
+        let arguments: Vec<OsString> = ["install", "-r", "C:/Users/alice/test app.hap"]
+            .into_iter()
+            .map(OsString::from)
+            .collect();
+        let text = describe_command(std::path::Path::new("hdc"), &arguments, Some(&serial));
+        assert_eq!(text, "hdc install -r <path>");
+
+        // 其他子命令保留参数原文，只做序列号脱敏。
+        let arguments: Vec<OsString> = ["shell", "echo SERIAL-9F2C"]
+            .into_iter()
+            .map(OsString::from)
+            .collect();
+        let text = describe_command(std::path::Path::new("hdc"), &arguments, Some(&serial));
+        assert_eq!(text, "hdc shell echo <redacted>");
+    }
+
+    #[test]
     fn framed_text_does_not_treat_clipboard_content_as_command_errors() {
         let output = "Pasteboard text: first line\nError: copied log\n[Fail] copied log\n";
         assert!(contains_stdout_failure_marker(output, None));
@@ -947,18 +1067,14 @@ mod tests {
         };
 
         let exited = tokio::time::timeout(Duration::from_secs(5), async {
-            while process
-                .inner
-                .try_wait()
-                .expect("查询测试组长状态")
-                .is_none()
-            {
+            while process.try_wait().expect("查询测试组长状态").is_none() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await;
         assert!(exited.is_ok(), "测试组长应在时限内退出");
         assert!(process_group_alive(pid), "忽略 TERM 的后代应仍留在进程组中");
+        assert!(!process.killed, "组长退出但进程组仍存活时不得标记为已清理");
 
         process
             .terminate_with_timeout(Duration::from_millis(200))

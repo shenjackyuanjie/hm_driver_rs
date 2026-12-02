@@ -128,7 +128,8 @@
 ## 验证记录
 
 - 已有自动验证：单元测试、模拟 HDC/RPC、文档测试、feature 组合编译、Clippy、
-  格式检查、Cargo 打包清单和五个 Agent 的字节/哈希核验。
+  格式检查、Cargo 打包清单和五个 Agent 的字节/哈希核验。第二轮复审的 unix 进程组
+  清理测试在 WSL Ubuntu 22.04 上以真实子进程执行，同一环境还运行了全量单元测试。
 - 历史真机记录：ARM64、Agent `v1.2.3` 分支；具体设备操作见 `tests/smoke.rs`。
   当前 `v1.2.5` 尚未真机验证，不继承 `v1.2.3` 的验证状态。
 - 待补真机验证：`v1.2.5` 的连接、部署、`localabstract` forward、RPC 与 UI 操作；

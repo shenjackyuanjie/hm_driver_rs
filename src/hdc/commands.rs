@@ -4,7 +4,7 @@
 //! 设备选择区分唯一在线设备与显式序列号，转发移除在删除前后查询规则以确认结果；
 //! 输出解析由相邻 `parse` 模块完成。
 
-use super::{CommandOutput, HdcRunner};
+use super::{CommandOutput, HdcRunner, ProbeOutput};
 use crate::types::{DeviceDescriptor, DeviceSelector, DeviceStatus, ForwardEndpoint, ForwardEntry};
 use crate::{DriverError, Result};
 use std::ffi::{OsStr, OsString};
@@ -49,13 +49,23 @@ impl HdcRunner {
         .await
     }
 
-    /// 执行查询类 shell 命令：只按退出码判定成败，不因 stdout 文本中的失败标记提前失败。
-    pub(crate) async fn shell_query(&self, command: &str) -> Result<CommandOutput> {
-        self.run_query(
-            [OsString::from("shell"), OsString::from(command)],
-            self.inner.config.command_timeout,
-        )
-        .await
+    /// 执行探测类 shell 命令：原样返回退出码、stdout 与 stderr。
+    ///
+    /// 不按退出码或输出中的失败文本提前转成错误，由调用方结合完整诊断自行判定；
+    /// 输出仍按当前设备序列号脱敏。用于存在性查询等需要区分「命令失败」与
+    /// 「内容包含失败词」的场景。
+    pub(crate) async fn shell_probe(&self, command: &str) -> Result<ProbeOutput> {
+        let executed = self
+            .execute(
+                [OsString::from("shell"), OsString::from(command)],
+                self.inner.config.command_timeout,
+            )
+            .await?;
+        Ok(ProbeOutput {
+            code: executed.code,
+            stdout: executed.output.stdout,
+            stderr: executed.output.stderr,
+        })
     }
 
     /// 执行返回带已知前缀文本数据的命令，不扫描有效数据内容中的失败标记。
@@ -94,7 +104,7 @@ impl HdcRunner {
     }
 
     pub async fn send_file(&self, local: &Path, remote: &str) -> Result<CommandOutput> {
-        debug!(target: "hm_driver_rs::hdc::commands", local = %local.display(), remote, "发送文件");
+        debug!(target: "hm_driver_rs::hdc::commands", "发送文件");
         self.run(
             [
                 OsString::from("file"),
@@ -108,7 +118,7 @@ impl HdcRunner {
     }
 
     pub async fn receive_file(&self, remote: &str, local: &Path) -> Result<CommandOutput> {
-        debug!(target: "hm_driver_rs::hdc::commands", remote, local = %local.display(), "接收文件");
+        debug!(target: "hm_driver_rs::hdc::commands", "接收文件");
         self.run(
             [
                 OsString::from("file"),
@@ -122,7 +132,7 @@ impl HdcRunner {
     }
 
     pub async fn install(&self, package: &Path, options: &[String]) -> Result<CommandOutput> {
-        debug!(target: "hm_driver_rs::hdc::commands", package = %package.display(), options = options.len(), "安装");
+        debug!(target: "hm_driver_rs::hdc::commands", options = options.len(), "安装");
         let mut arguments = Vec::with_capacity(options.len() + 2);
         arguments.push(OsString::from("install"));
         arguments.extend(options.iter().map(|option| OsString::from(option.as_str())));

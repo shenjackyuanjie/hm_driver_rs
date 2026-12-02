@@ -47,6 +47,10 @@ Agent 接入可用 `cargo +1.88.0 test --no-default-features` 验证。
 低 API Level、自定义网络场景启动失败后的清理，以及字体临时文件清理；不修改真机。
 本轮还使用模拟 HDC/RPC 覆盖启动/安装参数顺序、存在性查询、显示与电源接口、托管
 网络会话，以及 DeviceLogger 的进程、拉取、restore 和清理路径。
+进程组清理另在 WSL Ubuntu 22.04 上运行真实子进程的 unix 回归测试；同一环境还执行
+全量单元测试。模拟测试覆盖自定义场景拒绝后删除、删除失败重试、信号终止保留待确认、
+`has_app()` 的 `device offline` 诊断、`has_file()` 的 stderr 诊断与 stdout 干扰、
+文件日志脱敏以及非法正则先停止抓取。
 可单独执行 `cargo test --all-features driver::system::tests`。
 
 仓库还提供一个默认忽略的真机冒烟测试。它固定验证 ARM64、UITest Agent `v1.2.5`，

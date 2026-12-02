@@ -34,6 +34,14 @@ pub(super) enum ManagedNetworkState {
         /// 是否为自定义场景配置。
         custom: bool,
     },
+    /// 已确认停止、只剩删除自定义配置的中间阶段。
+    ///
+    /// 停止命令成功后进入该阶段；删除配置失败时保留在这里，重试只需再次删除，
+    /// 不再重复发送停止命令。只有删除成功才回到空闲状态。
+    Stopped {
+        /// 待删除的自定义场景 ID。
+        scenario_id: u32,
+    },
 }
 
 impl HmDriver {
@@ -449,7 +457,12 @@ impl HmDriver {
     ///
     /// 启动前会停止当前托管场景。自定义场景停止时会自动删除配置；创建失败时不保留
     /// 旧的激活状态。启动命令发送后会先记为待确认，取消、超时或输出无法识别时保留，
-    /// 由后续 stop 或新的托管 start 停止并删除配置。显式场景 API 与托管接口不应混用。
+    /// 由后续 stop 或新的托管 start 停止并删除配置。
+    ///
+    /// 设备明确拒绝启动（有明确退出码，或 0 退出但回显失败标记）时会立即尝试删除刚创建
+    /// 的配置：删除成功回到空闲状态并返回原错误，删除失败保留「已停止、待删除」阶段并
+    /// 返回删除错误，重试只再做删除。结果未知（信号终止、超时等）不做破坏性删除。
+    /// 显式场景 API 与托管接口不应混用。
     pub async fn start_network_simulation(&self, scenario: NetworkScenario) -> Result<()> {
         scenario.validate()?;
         let mut state = self.inner.network_session.lock().await;
@@ -468,17 +481,44 @@ impl HmDriver {
                 Ok(())
             }
             Err(error) => {
-                reconcile_failed_start(&mut state, scenario_id, true, &error);
-                Err(error)
+                // 设备明确拒绝时删除刚创建的配置；删除失败保留状态以便 stop 重试。
+                match self
+                    .cleanup_failed_custom_start(&mut state, scenario_id, &error)
+                    .await
+                {
+                    Ok(()) => Err(error),
+                    Err(cleanup_error) => Err(cleanup_error),
+                }
             }
         }
+    }
+
+    /// 启动命令明确失败后清理刚创建的自定义场景配置。
+    ///
+    /// 只有明确拒绝（[`DriverError::HdcCommand`] 且带退出码）时才删除配置：设备没有
+    /// 启动该场景，本地直接记为「已停止、待删除」，删除成功回到空闲状态，删除失败保留
+    /// 该阶段并返回删除错误，重试只需再次删除。结果未知的失败保留待确认状态，不做破坏性
+    /// 删除，由后续 stop 或新的托管 start 停止并按需删除。
+    async fn cleanup_failed_custom_start(
+        &self,
+        state: &mut ManagedNetworkState,
+        scenario_id: u32,
+        error: &DriverError,
+    ) -> Result<()> {
+        if !is_confirmed_rejection(error) {
+            reconcile_failed_start(state, scenario_id, true, error);
+            return Ok(());
+        }
+        self.delete_stopped_custom_scenario(state, scenario_id)
+            .await
     }
 
     /// 停止当前托管网络模拟场景。
     ///
     /// 没有激活场景时返回 `true`。待确认的场景同样会尝试停止并按需删除配置，
-    /// 避免取消或超时后遗留设备端状态。自定义场景停止成功后会删除配置；删除失败仍清除
-    /// 本地激活状态并返回错误。停止失败时保留当前状态，以便调用方重试。
+    /// 避免取消或超时后遗留设备端状态。自定义场景停止成功后先记为「已停止、待删除」再
+    /// 删除配置：只有删除成功才回到空闲状态，删除失败保留场景 ID 并返回错误，再次调用
+    /// 只重试删除，不再要求先成功发送停止命令。停止失败时保留当前状态，以便调用方重试。
     pub async fn stop_network_simulation(&self) -> Result<bool> {
         let mut state = self.inner.network_session.lock().await;
         self.stop_managed_network_locked(&mut state).await
@@ -498,6 +538,12 @@ impl HmDriver {
     async fn stop_managed_network_locked(&self, state: &mut ManagedNetworkState) -> Result<bool> {
         let (scenario_id, custom) = match *state {
             ManagedNetworkState::Idle => return Ok(true),
+            // 已确认停止：重试只补做删除，不再依赖停止命令。
+            ManagedNetworkState::Stopped { scenario_id } => {
+                self.delete_stopped_custom_scenario(state, scenario_id)
+                    .await?;
+                return Ok(true);
+            }
             ManagedNetworkState::Active {
                 scenario_id,
                 custom,
@@ -508,11 +554,29 @@ impl HmDriver {
             } => (scenario_id, custom),
         };
         self.stop_network_scenario(scenario_id).await?;
-        *state = ManagedNetworkState::Idle;
         if custom {
-            self.delete_network_scenario(scenario_id).await?;
+            // 停止已确认，之后只剩删除配置；删除失败时保留 ID 供下次重试。
+            self.delete_stopped_custom_scenario(state, scenario_id)
+                .await?;
+        } else {
+            *state = ManagedNetworkState::Idle;
         }
         Ok(true)
+    }
+
+    /// 删除已停止场景的自定义配置。
+    ///
+    /// 进入时先记入「已停止、待删除」阶段：删除成功回到空闲状态，删除失败保留该阶段
+    /// 并返回删除错误，调用方再次 stop 时只重试删除。
+    async fn delete_stopped_custom_scenario(
+        &self,
+        state: &mut ManagedNetworkState,
+        scenario_id: u32,
+    ) -> Result<()> {
+        *state = ManagedNetworkState::Stopped { scenario_id };
+        self.delete_network_scenario(scenario_id).await?;
+        *state = ManagedNetworkState::Idle;
+        Ok(())
     }
 
     pub(super) async fn ensure_testhelper(&self, capability: &str) -> Result<()> {
@@ -684,6 +748,15 @@ fn remote_font_path(local: &Path) -> String {
     )
 }
 
+/// 设备是否明确拒绝启动命令。
+///
+/// 只有 [`DriverError::HdcCommand`] 带退出码时才算确认拒绝：非零退出码表示设备返回
+/// 失败，退出码 0 但命中失败标记同样说明设备回显了错误。超时、信号终止（退出码未知）
+/// 和输出无法识别都不在此列。
+fn is_confirmed_rejection(error: &DriverError) -> bool {
+    matches!(error, DriverError::HdcCommand { code: Some(_), .. })
+}
+
 /// 启动命令失败后的托管状态：设备明确拒绝时确认未启动，其余情况保留待确认状态。
 fn reconcile_failed_start(
     state: &mut ManagedNetworkState,
@@ -691,14 +764,14 @@ fn reconcile_failed_start(
     custom: bool,
     error: &DriverError,
 ) {
-    *state = match error {
-        // 非零退出码或明确的失败标记：设备拒绝了启动命令，场景没有启动。
-        DriverError::HdcCommand { .. } => ManagedNetworkState::Idle,
-        // 超时、进程启动失败或输出无法识别：结果未知，保留待确认供后续清理。
-        _ => ManagedNetworkState::Unconfirmed {
+    *state = if is_confirmed_rejection(error) {
+        ManagedNetworkState::Idle
+    } else {
+        // 超时、信号终止、进程启动失败或输出无法识别：结果未知，保留待确认供后续清理。
+        ManagedNetworkState::Unconfirmed {
             scenario_id,
             custom,
-        },
+        }
     };
 }
 
@@ -991,6 +1064,17 @@ mod tests {
         let mut steps = network("-e 1", "Success");
         steps.push(shell(&format!("netcopilot -s {scenario_id}"), output));
         steps
+    }
+
+    /// 启动命令返回 HDC 命令错误；code 为 None 表示结果未知（信号终止等）。
+    fn rejected_start_step(scenario_id: u32, code: Option<i32>) -> Step {
+        Step {
+            arguments: vec!["shell".into(), format!("netcopilot -s {scenario_id}")],
+            result: Err(DriverError::HdcCommand {
+                code,
+                message: "start rejected".into(),
+            }),
+        }
     }
 
     #[tokio::test]
@@ -1388,7 +1472,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn managed_network_custom_start_failure_keeps_unconfirmed_and_deletes() {
+    async fn managed_network_custom_unrecognized_start_keeps_unconfirmed() {
         let scenario = NetworkScenario::new("managed", 0, 0, 0, 0, 0.0, 0.0).unwrap();
         let mut steps = custom_start_steps(&scenario, "Failed");
         steps.extend(network("-e 1", "Success"));
@@ -1405,6 +1489,109 @@ mod tests {
             ManagedNetworkState::Unconfirmed {
                 scenario_id: 1000,
                 custom: true,
+            }
+        );
+        assert!(driver.stop_network_simulation().await.unwrap());
+        assert_eq!(managed_state(&driver).await, ManagedNetworkState::Idle);
+        assert!(pending.lock().unwrap().is_empty());
+    }
+
+    /// 构造「创建自定义场景成功、启动命令失败」的公共步骤。
+    fn custom_start_failure_steps(scenario: &NetworkScenario, code: Option<i32>) -> Vec<Step> {
+        let mut steps = network("-e 1", "Success");
+        steps.extend(network("-p", "1 | Elevator\n"));
+        steps.extend(network(
+            &format!("-a {}", shell_quote(&custom_payload(scenario))),
+            "Success",
+        ));
+        steps.extend(network("-p", "1 | Elevator\n1000 | managed\n"));
+        steps.push(rejected_start_step(1000, code));
+        steps
+    }
+
+    #[tokio::test]
+    async fn managed_network_custom_rejected_start_deletes_configuration() {
+        // 设备明确拒绝启动（非零退出码）时立即删除刚创建的配置并回到空闲状态。
+        let scenario = NetworkScenario::new("managed", 100, 200, 10, 20, 0.01, 0.02).unwrap();
+        let mut steps = custom_start_failure_steps(&scenario, Some(1));
+        steps.extend(network("-d 1000", "Success"));
+        let (driver, pending) = mock_driver(steps, Some(26)).await;
+
+        assert!(matches!(
+            driver.start_network_simulation(scenario).await,
+            Err(DriverError::HdcCommand { code: Some(1), .. })
+        ));
+        assert_eq!(managed_state(&driver).await, ManagedNetworkState::Idle);
+        assert!(pending.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn managed_network_custom_rejected_start_delete_failure_keeps_stopped() {
+        // 删除配置失败：设备已确认没有启动该场景，保留「已停止、待删除」，
+        // 重试只再删除，不再发送停止命令。
+        let scenario = NetworkScenario::new("managed", 100, 200, 10, 20, 0.01, 0.02).unwrap();
+        let mut steps = custom_start_failure_steps(&scenario, Some(1));
+        steps.extend(network("-d 1000", "Failed"));
+        steps.extend(network("-d 1000", "Success"));
+        let (driver, pending) = mock_driver(steps, Some(26)).await;
+
+        assert!(matches!(
+            driver.start_network_simulation(scenario).await,
+            Err(DriverError::Protocol(_))
+        ));
+        assert_eq!(
+            managed_state(&driver).await,
+            ManagedNetworkState::Stopped { scenario_id: 1000 }
+        );
+        assert!(driver.stop_network_simulation().await.unwrap());
+        assert_eq!(managed_state(&driver).await, ManagedNetworkState::Idle);
+        assert!(pending.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn managed_network_custom_signalled_start_keeps_unconfirmed() {
+        // 退出码未知（信号终止等）时不做破坏性删除，保留待确认状态由后续 stop 清理。
+        let scenario = NetworkScenario::new("managed", 100, 200, 10, 20, 0.01, 0.02).unwrap();
+        let mut steps = custom_start_failure_steps(&scenario, None);
+        steps.extend(network("-e 1", "Success"));
+        steps.extend(network("-c 1000", "Success"));
+        steps.extend(network("-d 1000", "Success"));
+        let (driver, pending) = mock_driver(steps, Some(26)).await;
+
+        assert!(matches!(
+            driver.start_network_simulation(scenario).await,
+            Err(DriverError::HdcCommand { code: None, .. })
+        ));
+        assert_eq!(
+            managed_state(&driver).await,
+            ManagedNetworkState::Unconfirmed {
+                scenario_id: 1000,
+                custom: true,
+            }
+        );
+        assert!(driver.stop_network_simulation().await.unwrap());
+        assert_eq!(managed_state(&driver).await, ManagedNetworkState::Idle);
+        assert!(pending.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn managed_network_by_id_signalled_start_keeps_unconfirmed() {
+        // 按 ID 启动同样区分退出码未知：保留待确认状态而非直接回到空闲。
+        let mut steps = network("-e 1", "Success");
+        steps.push(rejected_start_step(6, None));
+        steps.extend(network("-e 1", "Success"));
+        steps.extend(network("-c 6", "Success"));
+        let (driver, pending) = mock_driver(steps, Some(26)).await;
+
+        assert!(matches!(
+            driver.start_network_simulation_by_id(6).await,
+            Err(DriverError::HdcCommand { code: None, .. })
+        ));
+        assert_eq!(
+            managed_state(&driver).await,
+            ManagedNetworkState::Unconfirmed {
+                scenario_id: 6,
+                custom: false,
             }
         );
         assert!(driver.stop_network_simulation().await.unwrap());
@@ -1463,12 +1650,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn managed_network_delete_failure_clears_active_state() {
+    async fn managed_network_delete_failure_keeps_stopped_and_retries_delete_only() {
+        // 首次删除失败：保留「已停止、待删除」，重试只再删除，不再发送停止命令。
         let scenario = NetworkScenario::new("managed", 0, 0, 0, 0, 0.0, 0.0).unwrap();
         let mut steps = custom_start_steps(&scenario, "Success");
         steps.extend(network("-e 1", "Success"));
         steps.extend(network("-c 1000", "Success"));
         steps.extend(network("-d 1000", "Failed"));
+        steps.extend(network("-d 1000", "Success"));
         let (driver, pending) = mock_driver(steps, Some(26)).await;
 
         driver.start_network_simulation(scenario).await.unwrap();
@@ -1476,8 +1665,104 @@ mod tests {
             driver.stop_network_simulation().await,
             Err(DriverError::Protocol(_))
         ));
-        assert_eq!(managed_state(&driver).await, ManagedNetworkState::Idle);
+        assert_eq!(
+            managed_state(&driver).await,
+            ManagedNetworkState::Stopped { scenario_id: 1000 }
+        );
         assert!(driver.stop_network_simulation().await.unwrap());
+        assert_eq!(managed_state(&driver).await, ManagedNetworkState::Idle);
+        assert!(pending.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn managed_network_repeated_delete_failure_keeps_scenario_id() {
+        // 连续删除失败不会丢失场景 ID，也不会回退到需要先停止的状态。
+        let scenario = NetworkScenario::new("managed", 0, 0, 0, 0, 0.0, 0.0).unwrap();
+        let mut steps = custom_start_steps(&scenario, "Success");
+        steps.extend(network("-e 1", "Success"));
+        steps.extend(network("-c 1000", "Success"));
+        steps.extend(network("-d 1000", "Failed"));
+        steps.extend(network("-d 1000", "Failed"));
+        steps.extend(network("-d 1000", "Success"));
+        let (driver, pending) = mock_driver(steps, Some(26)).await;
+
+        driver.start_network_simulation(scenario).await.unwrap();
+        for _ in 0..2 {
+            assert!(matches!(
+                driver.stop_network_simulation().await,
+                Err(DriverError::Protocol(_))
+            ));
+            assert_eq!(
+                managed_state(&driver).await,
+                ManagedNetworkState::Stopped { scenario_id: 1000 }
+            );
+        }
+        assert!(driver.stop_network_simulation().await.unwrap());
+        assert_eq!(managed_state(&driver).await, ManagedNetworkState::Idle);
+        assert!(pending.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn managed_network_custom_stop_failure_retries_stop_then_delete() {
+        // 停止命令失败：保留激活状态，重试时重新停止并删除。
+        let scenario = NetworkScenario::new("managed", 0, 0, 0, 0, 0.0, 0.0).unwrap();
+        let mut steps = custom_start_steps(&scenario, "Success");
+        steps.extend(network("-e 1", "Success"));
+        steps.extend(network("-c 1000", "Failed"));
+        steps.extend(network("-e 1", "Success"));
+        steps.extend(network("-c 1000", "Success"));
+        steps.extend(network("-d 1000", "Success"));
+        let (driver, pending) = mock_driver(steps, Some(26)).await;
+
+        driver.start_network_simulation(scenario).await.unwrap();
+        assert!(matches!(
+            driver.stop_network_simulation().await,
+            Err(DriverError::Protocol(_))
+        ));
+        assert_eq!(
+            managed_state(&driver).await,
+            ManagedNetworkState::Active {
+                scenario_id: 1000,
+                custom: true,
+            }
+        );
+        assert!(driver.stop_network_simulation().await.unwrap());
+        assert_eq!(managed_state(&driver).await, ManagedNetworkState::Idle);
+        assert!(pending.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn managed_network_unconfirmed_custom_delete_failure_keeps_stopped() {
+        // 待确认的自定义场景：停止成功后删除失败，同样保留待删除阶段供重试。
+        let scenario = NetworkScenario::new("managed", 0, 0, 0, 0, 0.0, 0.0).unwrap();
+        let mut steps = custom_start_steps(&scenario, "Failed");
+        steps.extend(network("-e 1", "Success"));
+        steps.extend(network("-c 1000", "Success"));
+        steps.extend(network("-d 1000", "Failed"));
+        steps.extend(network("-d 1000", "Success"));
+        let (driver, pending) = mock_driver(steps, Some(26)).await;
+
+        assert!(matches!(
+            driver.start_network_simulation(scenario).await,
+            Err(DriverError::Protocol(_))
+        ));
+        assert_eq!(
+            managed_state(&driver).await,
+            ManagedNetworkState::Unconfirmed {
+                scenario_id: 1000,
+                custom: true,
+            }
+        );
+        assert!(matches!(
+            driver.stop_network_simulation().await,
+            Err(DriverError::Protocol(_))
+        ));
+        assert_eq!(
+            managed_state(&driver).await,
+            ManagedNetworkState::Stopped { scenario_id: 1000 }
+        );
+        assert!(driver.stop_network_simulation().await.unwrap());
+        assert_eq!(managed_state(&driver).await, ManagedNetworkState::Idle);
         assert!(pending.lock().unwrap().is_empty());
     }
 

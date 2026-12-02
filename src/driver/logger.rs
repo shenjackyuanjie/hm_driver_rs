@@ -385,6 +385,9 @@ impl DeviceLogger {
         expected_times: usize,
         negate: bool,
     ) -> Result<bool> {
+        // 先在同一状态锁内停止抓取并打开快照，再编译正则：正则非法时不留下仍在
+        // 运行的抓取任务；停止失败时优先返回清理错误。
+        let file = self.stop_and_open_log().await?;
         let pattern = if regex {
             Some(Regex::new(keyword).map_err(|error| {
                 DriverError::InvalidArgument(format!("日志检查正则表达式无效：{error}"))
@@ -392,7 +395,6 @@ impl DeviceLogger {
         } else {
             None
         };
-        let file = self.stop_and_open_log().await?;
         let mut reader = tokio::io::BufReader::new(file);
         let mut matches = 0usize;
         loop {
@@ -974,6 +976,54 @@ mod tests {
             logger.check_not_exist_keyword("hit", false, 1).await,
             Err(DriverError::Io(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn invalid_regex_stops_capture_before_reporting_error() {
+        let temp = tempfile::tempdir().unwrap();
+        let local = std::path::absolute(temp.path().join("invalid-regex.log")).unwrap();
+        let mut steps = vec![shell("hilog -r", "")];
+        steps.extend(stop_steps(&local));
+        let (spec, terminated, _) = process_spec(false, 0);
+        let (_driver, logger, pending, _calls, _paths) = mock_driver(steps, vec![spec]).await;
+        logger.start_log(&local).await.unwrap();
+        tokio::fs::write(&local, b"hit\n").await.unwrap();
+        assert!(logger.is_running().await.unwrap());
+
+        // 正则非法也要先停止抓取：检查不会留下仍在运行的抓取任务。
+        assert!(matches!(
+            logger.check_log("[", true, 1).await,
+            Err(DriverError::InvalidArgument(_))
+        ));
+        assert!(!logger.is_running().await.unwrap());
+        assert!(terminated.load(Ordering::Acquire));
+        assert!(pending.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn check_log_reports_stop_failure_before_invalid_regex_error() {
+        let temp = tempfile::tempdir().unwrap();
+        let local = std::path::absolute(temp.path().join("stop-fail-regex.log")).unwrap();
+        let mut failed_recv = file_recv("<remote>", &local);
+        failed_recv.result = Err(DriverError::HdcCommand {
+            code: Some(1),
+            message: "receive failed".into(),
+        });
+        let steps = vec![
+            shell("hilog -r", ""),
+            shell("killall hilog", ""),
+            failed_recv,
+        ];
+        let (spec, _terminated, _) = process_spec(false, 0);
+        let (_driver, logger, pending, _calls, _paths) = mock_driver(steps, vec![spec]).await;
+        logger.start_log(&local).await.unwrap();
+
+        // 停止抓取失败时优先返回清理错误，不因正则非法而先报参数错误。
+        assert!(matches!(
+            logger.check_log("[", true, 1).await,
+            Err(DriverError::HdcCommand { .. })
+        ));
+        assert!(pending.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

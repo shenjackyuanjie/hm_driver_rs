@@ -121,7 +121,7 @@ async fn main() -> Result<()> {
 （分别为 `DeviceSerial(<redacted>)` 和 `<redacted>`）；只有显式调用
 `expose_secret()` 才能取得原值，调用方不应把原值写入日志。驱动自己的 DEBUG 日志
 记录脱敏后的命令行：`-t` / `--target` 后的参数与参数内出现的序列号原文都替换为
-`<redacted>`。
+`<redacted>`；文件发送、接收和安装的 DEBUG 日志路径同样经由脱敏 helper 输出。
 
 `HdcConfig` 可以设置：
 
@@ -177,16 +177,19 @@ session generation。
 - `InputTextMode`、`input_text_at_with_mode()` 和 `input_text_on_current_cursor()`
   在指定模式或焦点输入时要求 API Level 20 及以上；`Element::input_text_with_mode()`
   具有相同限制。
-- `has_app()` 复用 `bm dump -n` 的查询执行路径：只按退出码判定命令成败，
-  stdout 中的 `failed to install`、`app not found` 等文本不会提前变成命令错误；
-  只有明确不存在/未安装输出返回 `false`，成功输出仍须为可解析 JSON。`has_file()`
-  使用 `ls -d -- <path>` 探测，只有诊断行以不存在原因后缀结尾才返回 `false`，
-  前导连字符路径与回显路径中的同名单词不会被误判。两者都可能受设备版本、语言和
+- `has_app()` 复用 `bm dump -n` 的查询执行路径并保留退出码、stdout 与 stderr：
+  合法 JSON 返回 `true`，明确不存在/未安装返回 `false`，`Error: device offline`、
+  `failed to ...` 等明确 HDC 错误返回 `HdcCommand`，无法识别的成功输出返回
+  `Protocol`。`has_file()` 使用 `ls -d -- <path>` 探测，只按 stderr 诊断行判定
+  缺失：独立中文原因行或以不存在原因后缀结尾的诊断行返回 `false`，stdout 内容、
+  权限拒绝和回显路径中的同名单词不会触发缺失判定。两者都可能受设备版本、语言和
   工具实现影响。
 - `start_network_simulation_by_id()`、`start_network_simulation()` 和
   `stop_network_simulation()` 维护本地托管状态；启动命令发出后若调用被取消、
   超时或输出无法识别，状态保持“待确认”，后续 `stop_network_simulation()` 或新的
-  托管启动会先尝试停止并按需删除配置。托管会话期间应统一使用托管接口，不建议与
+  托管启动会先尝试停止并按需删除配置。自定义场景被设备明确拒绝（带退出码）时会立即
+  尝试删除刚创建的配置：删除成功回到空闲，删除失败保留“待确认”以便停止时重试；
+  退出码未知（信号终止等）保留“待确认”。托管会话期间应统一使用托管接口，不建议与
   `start_network_scenario()` 等显式场景 API 混用。
 - ARM64 Agent `v1.2.5` 当前为 `official_reference_only`；本轮新增能力均未完成真机
   验证，接入时应保留设备输出和清理失败的处理路径。

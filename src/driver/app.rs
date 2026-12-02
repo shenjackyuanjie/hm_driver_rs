@@ -24,12 +24,14 @@ impl HmDriver {
     ///
     /// 每个选项作为独立 HDC 参数，顺序为 `install`、选项、包路径；不会经过主机 shell。
     /// 安装由 HDC 处理，使用 [`crate::HdcConfig::transfer_timeout`]；安装或传输失败返回 HDC 错误。
+    /// 本层 DEBUG 日志只记录操作类别与选项数量，不写出原始包路径。
     pub async fn install_app_with_options(
         &self,
         package: impl AsRef<Path>,
         options: &[String],
     ) -> Result<()> {
-        debug!(target: "hm_driver_rs::app", package = %package.as_ref().display(), options = options.len(), "安装应用");
+        // 公开层日志只记录操作类别与选项数量，不写出原始包路径。
+        debug!(target: "hm_driver_rs::app", options = options.len(), "安装应用");
         self.inner
             .hdc
             .install(package.as_ref(), options)
@@ -136,36 +138,32 @@ impl HmDriver {
 
     /// 判断指定包名的应用是否已安装。
     ///
-    /// 复用 `bm dump -n` 的查询执行路径：只按退出码判定命令成败，stdout 中出现的
-    /// `failed to install`、`app not found` 等文本不会提前变成命令错误。退出码为 0
-    /// 且 stdout 可解析为 JSON 对象时返回 `true`；只有命令失败或非 JSON 输出匹配严格
-    /// 缺失模式时返回 `false`。无法识别的成功输出返回 [`DriverError::Protocol`]，
-    /// 权限、设备离线和其他命令错误原样返回。
+    /// 查询路径保留退出码、stdout 与 stderr：退出码为 0 且 stdout 可解析为 JSON 对象时
+    /// 返回 `true`；输出明确表示应用缺失（`not exist`、`not installed` 等）时返回
+    /// `false`。其他明确的 HDC 错误（`Error: device offline`、`failed to ...`、
+    /// `Permission denied` / `Access denied` 等，包括退出码为 0 但回显错误文本的
+    /// 情况）返回 [`DriverError::HdcCommand`] 并保留诊断文本；只有无法识别的成功输出
+    /// 返回 [`DriverError::Protocol`]。
+    /// 超时、进程启动失败等其他错误原样返回。
     pub async fn has_app(&self, bundle: &AppIdentifier) -> Result<bool> {
-        let command = app_info_command(bundle);
-        let output = match self.inner.hdc.shell_query(&command).await {
-            Ok(output) => output,
-            Err(DriverError::HdcCommand { message, .. })
-                if is_explicit_missing_app_error(&message) =>
-            {
-                return Ok(false);
-            }
-            Err(error) => return Err(error),
-        };
-        match parse_app_info_output(&output.stdout) {
-            Ok(_) => Ok(true),
-            Err(_)
-                if is_explicit_missing_app_error(&format!(
-                    "{}\n{}",
-                    output.stdout, output.stderr
-                )) =>
-            {
-                Ok(false)
-            }
-            Err(_) => Err(DriverError::Protocol(
-                "应用存在性查询输出不是可识别的 JSON 对象".into(),
-            )),
+        let output = self
+            .inner
+            .hdc
+            .shell_probe(&app_info_command(bundle))
+            .await?;
+        if output.succeeded() && parse_app_info_output(&output.stdout).is_ok() {
+            return Ok(true);
         }
+        let text = format!("{}\n{}", output.stdout, output.stderr);
+        if is_explicit_missing_app_error(&text) {
+            return Ok(false);
+        }
+        if output.succeeded() && !crate::hdc::contains_clear_hdc_failure(&text) {
+            return Err(DriverError::Protocol(
+                "应用存在性查询输出不是可识别的 JSON 对象".into(),
+            ));
+        }
+        Err(output.command_error())
     }
 
     /// 解析应用的 Ability 列表。

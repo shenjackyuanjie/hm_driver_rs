@@ -6,14 +6,14 @@
 
 use super::app::shell_quote;
 use super::{HmDriver, RemoteFileGuard, next_operation_id};
-use crate::hdc::CommandOutput;
+use crate::hdc::{CommandOutput, contains_clear_hdc_failure};
 use crate::types::{ForwardEntry, ScreenshotMethod};
 use crate::{DriverError, Result};
 use std::path::Path;
 use tempfile::tempdir;
 use tracing::{debug, trace};
 
-/// 诊断信息中表示目标路径不存在的后缀；只匹配诊断原因，不扫描回显路径中的词。
+/// 诊断信息中表示目标路径不存在的行尾后缀；只匹配诊断原因，不扫描回显路径中的词。
 const MISSING_PATH_SUFFIXES: [&str; 4] = [
     ": No such file or directory",
     ": no such file or directory",
@@ -21,17 +21,25 @@ const MISSING_PATH_SUFFIXES: [&str; 4] = [
     ": 没有那个文件或目录",
 ];
 
-fn is_explicit_missing_file_error(output: &str) -> bool {
-    output.lines().any(|line| {
+/// 独立成行的中文缺失原因。
+const MISSING_REASON_LINES: [&str; 2] = ["不存在", "没有那个文件或目录"];
+
+/// 判断 stderr 是否存在明确的「目标不存在」诊断行。
+///
+/// 只读取 stderr：stdout 中的回显路径、提示文本不参与判断，避免缺失原因与普通输出
+/// 拼接后漏判或误判。判定只看诊断原因本身：独立中文原因行或以不存在原因后缀结尾的
+/// 诊断行。回显路径里出现的同名单词（例如路径含 `Permission denied`）不参与判断，
+/// 因此不会遮盖真正的缺失后缀；权限拒绝行本身以权限原因结尾，不算缺失。
+fn is_explicit_missing_file_error(stderr: &str) -> bool {
+    stderr.lines().any(|line| {
         let line = line.trim();
-        let line = line
-            .strip_prefix("stderr:")
-            .or_else(|| line.strip_prefix("stdout:"))
-            .unwrap_or(line)
-            .trim();
-        MISSING_PATH_SUFFIXES
-            .iter()
-            .any(|suffix| line.ends_with(suffix))
+        if line.is_empty() {
+            return false;
+        }
+        MISSING_REASON_LINES.contains(&line)
+            || MISSING_PATH_SUFFIXES
+                .iter()
+                .any(|suffix| line.ends_with(suffix))
     })
 }
 
@@ -39,8 +47,9 @@ impl HmDriver {
     /// 将本地文件发送到设备端。
     ///
     /// `local` 是主机路径，`remote` 是设备路径，使用文件传输超时；失败返回 HDC 错误。
+    /// 本层 DEBUG 日志只记录操作类别，不写出原始路径。
     pub async fn push_file(&self, local: impl AsRef<Path>, remote: &str) -> Result<()> {
-        debug!(target: "hm_driver_rs::files", local = %local.as_ref().display(), remote, "推送文件");
+        debug!(target: "hm_driver_rs::files", "推送文件");
         self.inner
             .hdc
             .send_file(local.as_ref(), remote)
@@ -51,8 +60,9 @@ impl HmDriver {
     /// 从设备端拉取文件到本地。
     ///
     /// `remote` 是设备路径，`local` 是主机目标路径，使用文件传输超时；失败返回 HDC 错误。
+    /// 本层 DEBUG 日志只记录操作类别，不写出原始路径。
     pub async fn pull_file(&self, remote: &str, local: impl AsRef<Path>) -> Result<()> {
-        debug!(target: "hm_driver_rs::files", remote, local = %local.as_ref().display(), "拉取文件");
+        debug!(target: "hm_driver_rs::files", "拉取文件");
         self.inner
             .hdc
             .receive_file(remote, local.as_ref())
@@ -63,32 +73,29 @@ impl HmDriver {
     /// 判断设备端路径是否存在。
     ///
     /// 空路径返回 `false`；路径以单个引用参数传给设备 `ls -d --`，以连字符开头的路径
-    /// 不会被解释为选项，也不会列出目录内容。命令成功时通常返回 `true`；若 stdout 为空且
-    /// stderr 明确表示不存在（诊断行以 `: No such file or directory` 或 `: 不存在` 等后缀
-    /// 结尾），也返回 `false`。只有 [`DriverError::HdcCommand`] 错误文本明确表示不存在时
-    /// 返回 `false`，权限、离线和回显路径中的同名单词不会触发该判定，其他命令错误原样返回。
+    /// 不会被解释为选项，也不会列出目录内容。命令成功时通常返回 `true`；stderr 中存在
+    /// 明确缺失原因时返回 `false`：独立中文原因行（`不存在`、`没有那个文件或目录`）
+    /// 或以 `: No such file or directory` 等后缀结尾的诊断行。
+    ///
+    /// 判定只读取 stderr，stdout 的回显、警告和内容不参与缺失判断；诊断行按原因后缀
+    /// 匹配，回显路径中的同名单词不会遮盖真实原因，`Permission denied` 也永不判为缺失。
+    /// 退出码为 0 但 stderr 是明确的 HDC 错误（设备离线、连接失败、权限拒绝等）时同样
+    /// 返回 [`DriverError::HdcCommand`]，不会当作路径存在；非零退出码且 stderr 没有
+    /// 缺失原因时也返回 [`DriverError::HdcCommand`]；超时、进程启动失败等其他错误原样返回。
     pub async fn has_file(&self, path: &str) -> Result<bool> {
         let path = path.trim();
         if path.is_empty() {
             return Ok(false);
         }
         let command = format!("ls -d -- {}", shell_quote(path));
-        match self.inner.hdc.shell(command).await {
-            Ok(output) => {
-                if output.stdout.trim().is_empty() && is_explicit_missing_file_error(&output.stderr)
-                {
-                    Ok(false)
-                } else {
-                    Ok(true)
-                }
-            }
-            Err(DriverError::HdcCommand { message, .. })
-                if is_explicit_missing_file_error(&message) =>
-            {
-                Ok(false)
-            }
-            Err(error) => Err(error),
+        let output = self.inner.hdc.shell_probe(&command).await?;
+        if is_explicit_missing_file_error(&output.stderr) {
+            return Ok(false);
         }
+        if output.succeeded() && !contains_clear_hdc_failure(&output.stderr) {
+            return Ok(true);
+        }
+        Err(output.command_error())
     }
 
     /// 显式执行设备端 shell。字符串不会交给主机 shell。

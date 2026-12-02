@@ -125,8 +125,10 @@ Level，未知 API Level 时按工具能力探测。其余系统/工具版本要
   上一个托管场景；`stop_network_simulation()` 停止当前场景，并在自定义场景停止后删除
   配置。启动命令发出前先把本地状态记为待确认：调用被取消、超时或输出无法识别时保留
   该状态，后续停止或新的托管启动仍会尝试停止并按需删除；准备阶段（API Level、工具
-  探测、启用模拟）失败或设备明确拒绝启动命令时回到空闲状态。托管会话期间不建议与
-  显式场景 API 混用，以免本地状态与设备状态不一致。
+  探测、启用模拟）失败回到空闲状态。自定义场景被设备明确拒绝启动（带退出码，或 0
+  退出但回显失败标记）时会立即尝试删除刚创建的配置：删除成功回到空闲，删除失败保留
+  待确认状态并返回清理错误；退出码未知（信号终止等）保留待确认状态。托管会话期间
+  不建议与显式场景 API 混用，以免本地状态与设备状态不一致。
 
 ```rust,no_run
 use hm_driver_rs::{HmDriver, NetworkScenario, Result, ViewMode};
@@ -158,9 +160,10 @@ async fn system_helpers(driver: &HmDriver) -> Result<()> {
 - `start_app_with_params()` 在每个参数外加设备 shell 引用，不经过主机 shell；
 - `stop_app()`、`clear_app()`；
 - `app_info()`：返回 `bm dump` 的原始 JSON；
-- `has_app()` 复用 `bm dump -n` 的查询路径，只按退出码判定成败，输出中的
-  `failed to install`、`app not found` 等文本不会提前失败；仅明确不存在/未安装时
-  返回 `false`，权限、离线、JSON 和其他错误透传；
+- `has_app()` 复用 `bm dump -n` 的查询路径并保留退出码、stdout 与 stderr：退出码
+  为 0 且输出可解析为 JSON 时返回 `true`，明确不存在/未安装时返回 `false`；
+  `Error: device offline`、`failed to ...` 等明确 HDC 错误（包括退出码为 0 但回显
+  错误文本）返回 `DriverError::HdcCommand`，只有无法识别的成功输出返回 `Protocol`；
 - `app_abilities()`、`main_ability_info()`、`main_ability()`：解析所有模块的 Ability，
   兼容根级和外层结果对象，并保留每项原始 JSON；
 - `current_app()`：读取当前前台应用及 Ability；
@@ -191,9 +194,10 @@ async fn app_parameters(driver: &HmDriver) -> Result<()> {
 
 - `push_file()` / `pull_file()`：设备与主机之间传输文件；
 - `has_file()` 对去除首尾空白后的路径执行 `ls -d -- <path>`，前导连字符不会被
-  当作选项；空路径返回 `false`，仅诊断行以 `: No such file or directory` 或
-  `: 不存在` 等不存在原因后缀结尾时返回 `false`，权限错误和回显路径中的同名单词
-  不会触发该判定，其他错误透传；
+  当作选项；空路径返回 `false`。缺失判定只读取 stderr：独立中文原因行（`不存在`、
+  `没有那个文件或目录`）或以 `: No such file or directory` 等后缀结尾的诊断行返回
+  `false`；stdout 内容、权限拒绝和警告不会触发缺失判定，非零退出码且 stderr 没有
+  缺失原因时返回 `DriverError::HdcCommand`；
 - `raw_shell()`：执行设备端 shell 并返回 `stdout`、`stderr` 和退出状态；
 - `screenshot()` / `screenshot_to()`：自动截图，优先使用 `snapshot_display`，失败时
   回退到 UITest `screenCap`；
@@ -283,8 +287,9 @@ async fn capture_log(driver: &HmDriver) -> Result<()> {
 临时路径与待执行的 restore；关闭开始后新的 `start_log()` 返回
 `DriverError::DriverClosed`，进行中的启动会让关闭流程等待其结束。
 `check_log()` 按“每行最多一次、实际次数精确等于 expected_times”判断；检查会先停止
-抓取并在同一状态锁内打开日志文件，之后读取该快照，其他句柄重新启动抓取不会让本次
-检查读到新文件。
+抓取并在同一状态锁内打开日志文件，然后编译正则并读取该快照。非法正则不会留下仍在
+运行的抓取任务，停止失败时优先返回清理错误；其他句柄重新启动抓取不会让本次检查读到
+新文件。
 
 过滤条件中 `regex = false` 时设备端使用 `grep -F` 按字面量匹配（`a.b` 不匹配
 `acb`），`regex = true` 时使用 `grep -E`；`ignore_case` 以 `-i` 叠加，模式一律位于
