@@ -121,7 +121,9 @@ async fn main() -> Result<()> {
 （分别为 `DeviceSerial(<redacted>)` 和 `<redacted>`）；只有显式调用
 `expose_secret()` 才能取得原值，调用方不应把原值写入日志。驱动自己的 DEBUG 日志
 记录脱敏后的命令行：`-t` / `--target` 后的参数与参数内出现的序列号原文都替换为
-`<redacted>`；文件发送、接收和安装的 DEBUG 日志路径同样经由脱敏 helper 输出。
+`<redacted>`。文件发送、接收和安装的 DEBUG 日志同样脱敏：公开入口只记录操作类别
+（如「推送文件」「安装应用」），HDC 命令行的路径操作数替换为 `<path>`，日志中不出现
+主机或设备的原始路径。
 
 `HdcConfig` 可以设置：
 
@@ -179,18 +181,22 @@ session generation。
   具有相同限制。
 - `has_app()` 复用 `bm dump -n` 的查询执行路径并保留退出码、stdout 与 stderr：
   合法 JSON 返回 `true`，明确不存在/未安装返回 `false`，`Error: device offline`、
-  `failed to ...` 等明确 HDC 错误返回 `HdcCommand`，无法识别的成功输出返回
+  `failed to ...`、`Permission denied` / `Access denied` 等明确 HDC 错误返回
+  `HdcCommand`（包括退出码为 0 但回显错误文本的情况），无法识别的成功输出返回
   `Protocol`。`has_file()` 使用 `ls -d -- <path>` 探测，只按 stderr 诊断行判定
-  缺失：独立中文原因行或以不存在原因后缀结尾的诊断行返回 `false`，stdout 内容、
-  权限拒绝和回显路径中的同名单词不会触发缺失判定。两者都可能受设备版本、语言和
-  工具实现影响。
+  缺失：独立中文原因行或以不存在原因后缀结尾的诊断行返回 `false`，判定只看诊断原因，
+  回显路径中的同名单词不会遮盖真实后缀；stdout 内容不参与判断；退出码为 0 但 stderr
+  是设备离线、连接失败或权限拒绝时返回 `HdcCommand`，不会当作路径存在。两者都可能受
+  设备版本、语言和工具实现影响。
 - `start_network_simulation_by_id()`、`start_network_simulation()` 和
   `stop_network_simulation()` 维护本地托管状态；启动命令发出后若调用被取消、
   超时或输出无法识别，状态保持“待确认”，后续 `stop_network_simulation()` 或新的
-  托管启动会先尝试停止并按需删除配置。自定义场景被设备明确拒绝（带退出码）时会立即
-  尝试删除刚创建的配置：删除成功回到空闲，删除失败保留“待确认”以便停止时重试；
-  退出码未知（信号终止等）保留“待确认”。托管会话期间应统一使用托管接口，不建议与
-  `start_network_scenario()` 等显式场景 API 混用。
+  托管启动会先尝试停止并按需删除配置。自定义场景停止成功后进入“已停止、待删除”
+  阶段：只有删除配置成功才回到空闲，删除失败保留场景 ID，重试只再做删除、不再要求
+  先成功发送停止命令；停止命令失败则保留原状态等待重试。自定义场景被设备明确拒绝
+  （带退出码）时会立即尝试删除刚创建的配置，同样落在“已停止、待删除”阶段，重试只需
+  删除；退出码未知（信号终止等）保留“待确认”。托管会话期间应统一使用托管接口，不
+  建议与 `start_network_scenario()` 等显式场景 API 混用。
 - ARM64 Agent `v1.2.5` 当前为 `official_reference_only`；本轮新增能力均未完成真机
   验证，接入时应保留设备输出和清理失败的处理路径。
 
