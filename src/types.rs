@@ -548,6 +548,62 @@ impl MouseButton {
     }
 }
 
+/// 控件文本输入模式。
+///
+/// 未设置的选项不会序列化；显式设置的 `false` 会保留。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InputTextMode {
+    /// 是否指定通过剪贴板粘贴输入。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paste: Option<bool>,
+    /// 是否追加到控件已有文本之后。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub addition: Option<bool>,
+}
+
+impl InputTextMode {
+    /// 设置是否指定通过剪贴板粘贴输入。
+    pub fn paste(mut self, value: bool) -> Self {
+        self.paste = Some(value);
+        self
+    }
+
+    /// 设置是否追加到控件已有文本之后。
+    pub fn addition(mut self, value: bool) -> Self {
+        self.addition = Some(value);
+        self
+    }
+}
+
+/// 单个按键的触发模式。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum KeyPressMode {
+    /// 普通单次按键。
+    #[default]
+    Normal,
+    /// 长按按键。
+    Long,
+    /// 双击按键。
+    Double,
+}
+
+/// 输入框中光标移动的方向。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CursorDirection {
+    /// 向左移动。
+    Left,
+    /// 向右移动。
+    Right,
+    /// 向上移动。
+    Up,
+    /// 向下移动。
+    Down,
+    /// 移动到文本开头。
+    Begin,
+    /// 移动到文本末尾。
+    End,
+}
+
 /// UI 事件监听类型。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UiEventType {
@@ -830,6 +886,28 @@ fn is_valid_identifier(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn input_text_mode_serializes_only_explicit_fields() {
+        let cases = [
+            (InputTextMode::default(), serde_json::json!({})),
+            (
+                InputTextMode::default().paste(false),
+                serde_json::json!({"paste": false}),
+            ),
+            (
+                InputTextMode::default().addition(true),
+                serde_json::json!({"addition": true}),
+            ),
+            (
+                InputTextMode::default().paste(true).addition(false),
+                serde_json::json!({"paste": true, "addition": false}),
+            ),
+        ];
+        for (mode, expected) in cases {
+            assert_eq!(serde_json::to_value(mode).unwrap(), expected);
+        }
+    }
 
     #[test]
     fn validates_network_scenario_parameters_and_builtin_ids() {

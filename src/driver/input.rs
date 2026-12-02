@@ -5,48 +5,97 @@
 //! 速度、时长、压力和 API Level 要求分别在公开方法中说明。
 
 use super::HmDriver;
+use super::app::shell_quote;
 use crate::gesture::Gesture;
 use crate::keycode::KeyCode;
-use crate::types::{MouseButton, Point, Position, SwipeArea, SwipeDirection};
+use crate::types::{
+    CursorDirection, InputTextMode, KeyPressMode, MouseButton, Point, Position, SwipeArea,
+    SwipeDirection,
+};
 use crate::{DriverError, Result};
 use serde_json::{Value, json};
 use std::time::Duration;
 use tracing::{debug, trace};
 
 impl HmDriver {
-    /// 通过按键码（原始值）发送按键事件。
+    /// 通过按键码（原始值）发送普通按键事件。
     ///
     /// 按键码范围 0–3200；需要类型安全的按键码请使用 [`press_key_code`](Self::press_key_code) 或 [`KeyCode`]。
     ///
     /// 超出范围返回 [`DriverError::InvalidCoordinate`]；使用 `uitest uiInput keyEvent` 命令。
     pub async fn press_key(&self, key_code: u32) -> Result<()> {
-        trace!(target: "hm_driver_rs::input", key_code, "按键事件");
-        if key_code > 3200 {
-            return Err(DriverError::InvalidCoordinate("按键码超过 3200".into()));
-        }
-        self.send_key_code(i32::try_from(key_code).expect("按键码已经限制为 3200 以下"))
+        self.press_key_with_mode(key_code, KeyPressMode::Normal)
             .await
     }
 
-    async fn send_key_code(&self, key_code: i32) -> Result<()> {
+    /// 按指定模式发送单个按键。
+    ///
+    /// 原始按键码范围为 0–3200。`Long` 和 `Double` 使用设备端 `uinput` 命令；
+    /// 非法按键码返回 [`DriverError::InvalidCoordinate`]。
+    pub async fn press_key_with_mode(&self, key_code: u32, mode: KeyPressMode) -> Result<()> {
+        trace!(target: "hm_driver_rs::input", key_code, ?mode, "按键事件");
+        if key_code > 3200 {
+            return Err(DriverError::InvalidCoordinate("按键码超过 3200".into()));
+        }
+        self.send_key_mode(
+            i32::try_from(key_code).expect("按键码已经限制为 3200 以下"),
+            mode,
+        )
+        .await
+    }
+
+    async fn send_key_mode(&self, key_code: i32, mode: KeyPressMode) -> Result<()> {
         if !(-1..=3200).contains(&key_code) {
             return Err(DriverError::InvalidCoordinate(
                 "按键码必须位于 -1 到 3200".into(),
             ));
         }
-        self.inner
-            .hdc
-            .shell(format!("uitest uiInput keyEvent {key_code}"))
-            .await
-            .map(|_| ())
+        let command = match mode {
+            KeyPressMode::Normal => format!("uitest uiInput keyEvent {key_code}"),
+            KeyPressMode::Long => format!("uinput -K -l {key_code}"),
+            KeyPressMode::Double => {
+                format!("uinput -K -d {key_code} -u {key_code} -i 200 -d {key_code} -u {key_code}")
+            }
+        };
+        self.inner.hdc.shell(command).await.map(|_| ())
     }
 
-    /// 通过 [`KeyCode`] 枚举发送按键事件。
+    /// 通过 [`KeyCode`] 枚举发送普通按键事件。
     ///
     /// 与原始值入口相同，支持枚举中的 `Unknown=-1`。
     pub async fn press_key_code(&self, key_code: KeyCode) -> Result<()> {
-        trace!(target: "hm_driver_rs::input", key = %key_code.value(), "按键(KeyCode)");
-        self.send_key_code(key_code.value()).await
+        self.press_key_code_with_mode(key_code, KeyPressMode::Normal)
+            .await
+    }
+
+    /// 通过 [`KeyCode`] 枚举按指定模式发送单个按键。
+    ///
+    /// 支持枚举中的 `Unknown=-1`；模式命令与 [`press_key_with_mode`](Self::press_key_with_mode) 一致。
+    pub async fn press_key_code_with_mode(
+        &self,
+        key_code: KeyCode,
+        mode: KeyPressMode,
+    ) -> Result<()> {
+        trace!(target: "hm_driver_rs::input", key = %key_code.value(), ?mode, "按键(KeyCode)");
+        self.send_key_mode(key_code.value(), mode).await
+    }
+
+    /// 在当前获得焦点的输入框中移动光标。
+    ///
+    /// `times` 为移动次数；零次不执行任何设备操作。
+    pub async fn move_cursor(&self, direction: CursorDirection, times: u32) -> Result<()> {
+        let key = match direction {
+            CursorDirection::Left => KeyCode::DpadLeft,
+            CursorDirection::Right => KeyCode::DpadRight,
+            CursorDirection::Up => KeyCode::DpadUp,
+            CursorDirection::Down => KeyCode::DpadDown,
+            CursorDirection::Begin => KeyCode::MoveHome,
+            CursorDirection::End => KeyCode::MoveEnd,
+        };
+        for _ in 0..times {
+            self.press_key_code(key).await?;
+        }
+        Ok(())
     }
 
     /// 同时触发两个或三个组合键。
@@ -621,12 +670,45 @@ impl HmDriver {
     }
 
     /// 通过 `Driver.inputText` 在默认坐标 `(1, 1)` 处输入文本。
-    ///
-    /// 独立的当前焦点输入命令入口列在 crate 文档的待补功能中。
     pub async fn input_text(&self, text: &str) -> Result<()> {
         trace!(target: "hm_driver_rs::input", text, "输入文本");
-        self.coordinate_call("inputText", json!([{"x": 1, "y": 1}, text]))
+        self.input_text_at_with_mode(Point::new(1, 1), text, None)
             .await
+    }
+
+    /// 在指定坐标通过 `Driver.inputText` 输入文本，并可指定输入模式。
+    ///
+    /// 文本不能包含 NUL。指定 [`InputTextMode`] 时要求 API Level 20 及以上；
+    /// 已知版本不足返回 [`DriverError::Unsupported`]。`None` 不追加 RPC 参数。
+    pub async fn input_text_at_with_mode(
+        &self,
+        point: Point,
+        text: &str,
+        mode: Option<InputTextMode>,
+    ) -> Result<()> {
+        validate_input_text(text)?;
+        if mode.is_some() {
+            self.require_api_level(20, "带模式文本输入").await?;
+        }
+        let mut args = vec![json!(point), json!(text)];
+        if let Some(mode) = mode {
+            args.push(json!(mode));
+        }
+        self.coordinate_call("inputText", Value::Array(args)).await
+    }
+
+    /// 在当前获得焦点的输入框中输入文本。
+    ///
+    /// 该能力要求 API Level 20 及以上，使用 `uitest uiInput text` 命令。
+    /// 文本不能包含 NUL；已知版本不足返回 [`DriverError::Unsupported`]。
+    pub async fn input_text_on_current_cursor(&self, text: &str) -> Result<()> {
+        validate_input_text(text)?;
+        self.require_api_level(20, "当前焦点文本输入").await?;
+        self.inner
+            .hdc
+            .shell(format!("uitest uiInput text {}", shell_quote(text)))
+            .await
+            .map(|_| ())
     }
 
     /// 隐藏当前系统软键盘。
@@ -813,6 +895,16 @@ fn validate_motion_speed(speed: u32) -> Result<()> {
     }
 }
 
+fn validate_input_text(text: &str) -> Result<()> {
+    if text.contains('\0') {
+        Err(DriverError::InvalidArgument(
+            "输入文本不能包含 NUL 字符".into(),
+        ))
+    } else {
+        Ok(())
+    }
+}
+
 /// 将 Duration 转换为 u32 毫秒，校验非零且不溢出。
 fn duration_millis(duration: Duration, name: &str) -> Result<u32> {
     if duration.is_zero() {
@@ -861,10 +953,275 @@ fn is_no_active_keyboard_error(error: &DriverError) -> bool {
 mod extended_input_tests {
     use super::*;
     use crate::rpc::{ApiDialect, RpcClient};
+    use std::collections::VecDeque;
     use std::sync::Arc;
+    use std::sync::Mutex as StdMutex;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpListener;
     use tokio::sync::Mutex;
+
+    struct HdcStep {
+        arguments: Vec<String>,
+        result: crate::Result<String>,
+    }
+
+    fn shell_step(command: &str) -> HdcStep {
+        HdcStep {
+            arguments: vec!["shell".into(), command.into()],
+            result: Ok(String::new()),
+        }
+    }
+
+    async fn mock_hdc_driver(
+        steps: Vec<HdcStep>,
+        api_level: Option<u32>,
+    ) -> (HmDriver, Arc<StdMutex<VecDeque<HdcStep>>>) {
+        use crate::hdc::{CommandOutput, HdcRunner};
+
+        let pending = Arc::new(StdMutex::new(VecDeque::from(steps)));
+        let handler_pending = pending.clone();
+        let hdc = HdcRunner::with_test_handler(move |arguments| {
+            let arguments: Vec<_> = arguments
+                .iter()
+                .map(|argument| argument.to_string_lossy().into_owned())
+                .collect();
+            let expected = handler_pending
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("非预期 HDC 调用");
+            assert_eq!(arguments, expected.arguments);
+            expected.result.map(|stdout| CommandOutput {
+                stdout,
+                stderr: String::new(),
+                status: 0,
+            })
+        });
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let rpc = RpcClient::connect(
+            listener.local_addr().unwrap().port(),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            4096,
+        )
+        .await
+        .unwrap();
+        let mut driver = HmDriver::with_test_rpc_api_level(rpc, ApiDialect::Modern, api_level);
+        Arc::get_mut(&mut driver.inner).unwrap().hdc = hdc;
+        (driver, pending)
+    }
+
+    async fn scripted_driver(
+        api_level: Option<u32>,
+        responses: Vec<Value>,
+    ) -> (HmDriver, Arc<Mutex<Vec<(String, Value)>>>) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let server_calls = calls.clone();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (reader, mut writer) = stream.into_split();
+            let mut lines = BufReader::new(reader).lines();
+            for result in responses {
+                let request: Value =
+                    serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                server_calls.lock().await.push((
+                    request["params"]["api"].as_str().unwrap().to_owned(),
+                    request["params"]["args"].clone(),
+                ));
+                let response = json!({
+                    "request_id": request["request_id"],
+                    "result": result,
+                    "exception": null
+                });
+                writer
+                    .write_all(serde_json::to_string(&response).unwrap().as_bytes())
+                    .await
+                    .unwrap();
+                writer.write_all(b"\n").await.unwrap();
+            }
+        });
+        let rpc = RpcClient::connect(port, Duration::from_secs(1), Duration::from_secs(1), 4096)
+            .await
+            .unwrap();
+        (
+            HmDriver::with_test_rpc_api_level(rpc, ApiDialect::Modern, api_level),
+            calls,
+        )
+    }
+
+    #[tokio::test]
+    async fn key_modes_use_official_commands_and_existing_methods_stay_normal() {
+        let (driver, pending) = mock_hdc_driver(
+            vec![
+                shell_step("uitest uiInput keyEvent 7"),
+                shell_step("uinput -K -l 7"),
+                shell_step("uinput -K -d 7 -u 7 -i 200 -d 7 -u 7"),
+                shell_step("uitest uiInput keyEvent 1"),
+                shell_step("uinput -K -l 18"),
+            ],
+            Some(20),
+        )
+        .await;
+
+        driver.press_key(7).await.unwrap();
+        driver
+            .press_key_with_mode(7, KeyPressMode::Long)
+            .await
+            .unwrap();
+        driver
+            .press_key_with_mode(7, KeyPressMode::Double)
+            .await
+            .unwrap();
+        driver.press_key_code(KeyCode::Home).await.unwrap();
+        driver
+            .press_key_code_with_mode(KeyCode::Power, KeyPressMode::Long)
+            .await
+            .unwrap();
+        assert!(pending.lock().unwrap().is_empty());
+
+        let (driver, pending) = mock_hdc_driver(Vec::new(), Some(20)).await;
+        assert!(matches!(
+            driver
+                .press_key_with_mode(3_201, KeyPressMode::Normal)
+                .await,
+            Err(DriverError::InvalidCoordinate(_))
+        ));
+        assert!(pending.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn current_cursor_input_checks_api_and_quotes_text() {
+        let text = "a'; echo unsafe\n正文  ";
+        let quoted = "'a'\\''; echo unsafe\n正文  '";
+        let command = format!("uitest uiInput text {quoted}");
+        assert_eq!(shell_quote(text), quoted);
+
+        for (api_level, supported) in [(Some(19), false), (Some(20), true), (None, true)] {
+            let steps = if supported {
+                vec![shell_step(&command)]
+            } else {
+                Vec::new()
+            };
+            let (driver, pending) = mock_hdc_driver(steps, api_level).await;
+            let result = driver.input_text_on_current_cursor(text).await;
+            if supported {
+                result.unwrap();
+            } else {
+                assert!(matches!(result, Err(DriverError::Unsupported(_))));
+            }
+            assert!(pending.lock().unwrap().is_empty());
+        }
+
+        let (driver, pending) = mock_hdc_driver(Vec::new(), Some(20)).await;
+        assert!(matches!(
+            driver.input_text_on_current_cursor("a\0b").await,
+            Err(DriverError::InvalidArgument(_))
+        ));
+        assert!(pending.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn move_cursor_repeats_keys_and_zero_is_noop() {
+        let (driver, pending) = mock_hdc_driver(
+            vec![
+                shell_step("uitest uiInput keyEvent 2014"),
+                shell_step("uitest uiInput keyEvent 2014"),
+                shell_step("uitest uiInput keyEvent 2014"),
+                shell_step("uitest uiInput keyEvent 2082"),
+            ],
+            Some(20),
+        )
+        .await;
+
+        driver.move_cursor(CursorDirection::Left, 3).await.unwrap();
+        driver.move_cursor(CursorDirection::End, 1).await.unwrap();
+        driver.move_cursor(CursorDirection::Right, 0).await.unwrap();
+        assert!(pending.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn driver_input_text_mode_controls_rpc_arguments() {
+        let (driver, calls) =
+            scripted_driver(Some(20), vec![Value::Null, Value::Null, Value::Null]).await;
+        driver.input_text("legacy").await.unwrap();
+        driver
+            .input_text_at_with_mode(Point::new(3, 4), "plain", None)
+            .await
+            .unwrap();
+        driver
+            .input_text_at_with_mode(
+                Point::new(5, 6),
+                "styled",
+                Some(InputTextMode::default().paste(false).addition(true)),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            *calls.lock().await,
+            vec![
+                (
+                    "Driver.inputText".into(),
+                    json!([{"x": 1, "y": 1}, "legacy"]),
+                ),
+                (
+                    "Driver.inputText".into(),
+                    json!([{"x": 3, "y": 4}, "plain"]),
+                ),
+                (
+                    "Driver.inputText".into(),
+                    json!([
+                        {"x": 5, "y": 6},
+                        "styled",
+                        {"paste": false, "addition": true}
+                    ]),
+                ),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn driver_input_text_mode_checks_known_api_level_and_accepts_unknown() {
+        for (api_level, supported) in [(Some(19), false), (Some(20), true), (None, true)] {
+            let responses = if supported {
+                vec![Value::Null]
+            } else {
+                Vec::new()
+            };
+            let (driver, calls) = scripted_driver(api_level, responses).await;
+            let result = driver
+                .input_text_at_with_mode(
+                    Point::new(1, 2),
+                    "text",
+                    Some(InputTextMode::default().paste(true)),
+                )
+                .await;
+            if supported {
+                result.unwrap();
+                assert_eq!(
+                    *calls.lock().await,
+                    vec![(
+                        "Driver.inputText".into(),
+                        json!([{"x": 1, "y": 2}, "text", {"paste": true}]),
+                    )]
+                );
+            } else {
+                assert!(matches!(result, Err(DriverError::Unsupported(_))));
+                assert!(calls.lock().await.is_empty());
+            }
+        }
+
+        let (driver, calls) = scripted_driver(Some(20), Vec::new()).await;
+        assert!(matches!(
+            driver
+                .input_text_at_with_mode(Point::new(1, 2), "a\0b", None)
+                .await,
+            Err(DriverError::InvalidArgument(_))
+        ));
+        assert!(calls.lock().await.is_empty());
+    }
 
     #[test]
     fn builds_touch_long_click_command_and_validates_duration() {

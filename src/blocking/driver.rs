@@ -7,10 +7,11 @@
 use super::{Element, UiWindow, XPathElement, block_on};
 use crate::{
     AbilityInfo, AgentProfile, AgentSource, AppIdentifier, BuiltinNetworkScenario, CommandOutput,
-    DeviceDescriptor, DeviceInfo, DeviceSelector, DisplayRotation, DisplaySize, DriverConfig,
-    ForwardEntry, Gesture, HdcConfig, KeyCode, MatchPattern, MouseButton, NetworkScenario,
-    NetworkScenarioInfo, OpenUrlMode, Point, Position, Result, ScreenState, ScreenshotMethod,
-    Selector, SwipeArea, SwipeDirection, UiEvent, UiEventType, UiNode, ViewMode, WindowFilter,
+    CursorDirection, DeviceDescriptor, DeviceInfo, DeviceSelector, DisplayRotation, DisplaySize,
+    DriverConfig, ForwardEntry, Gesture, HdcConfig, InputTextMode, KeyCode, KeyPressMode,
+    MatchPattern, MouseButton, NetworkScenario, NetworkScenarioInfo, OpenUrlMode, Point, Position,
+    Result, ScreenState, ScreenshotMethod, Selector, SwipeArea, SwipeDirection, UiEvent,
+    UiEventType, UiNode, ViewMode, WindowFilter,
 };
 use serde_json::Value;
 use std::net::IpAddr;
@@ -236,11 +237,32 @@ impl HmDriver {
         block_on(self.inner.press_key(key_code))?
     }
 
+    /// 按指定模式发送单个按键。
+    ///
+    /// 参数、返回值和设备要求见 [`crate::HmDriver::press_key_with_mode`]。
+    pub fn press_key_with_mode(&self, key_code: u32, mode: KeyPressMode) -> Result<()> {
+        block_on(self.inner.press_key_with_mode(key_code, mode))?
+    }
+
     /// 通过 [`KeyCode`] 枚举发送按键事件。
     ///
     /// 参数、返回值和设备要求见 [`crate::HmDriver::press_key_code`]。
     pub fn press_key_code(&self, key_code: KeyCode) -> Result<()> {
         block_on(self.inner.press_key_code(key_code))?
+    }
+
+    /// 通过 [`KeyCode`] 枚举按指定模式发送单个按键。
+    ///
+    /// 参数、返回值和设备要求见 [`crate::HmDriver::press_key_code_with_mode`]。
+    pub fn press_key_code_with_mode(&self, key_code: KeyCode, mode: KeyPressMode) -> Result<()> {
+        block_on(self.inner.press_key_code_with_mode(key_code, mode))?
+    }
+
+    /// 在当前获得焦点的输入框中移动光标。
+    ///
+    /// 参数、返回值和设备要求见 [`crate::HmDriver::move_cursor`]。
+    pub fn move_cursor(&self, direction: CursorDirection, times: u32) -> Result<()> {
+        block_on(self.inner.move_cursor(direction, times))?
     }
 
     /// 同时触发两个或三个组合键。
@@ -583,6 +605,25 @@ impl HmDriver {
     /// 参数、返回值和设备要求见 [`crate::HmDriver::input_text`]。
     pub fn input_text(&self, text: &str) -> Result<()> {
         block_on(self.inner.input_text(text))?
+    }
+
+    /// 在指定坐标输入文本，并可指定输入模式。
+    ///
+    /// 参数、返回值和设备要求见 [`crate::HmDriver::input_text_at_with_mode`]。
+    pub fn input_text_at_with_mode(
+        &self,
+        point: Point,
+        text: &str,
+        mode: Option<InputTextMode>,
+    ) -> Result<()> {
+        block_on(self.inner.input_text_at_with_mode(point, text, mode))?
+    }
+
+    /// 在当前获得焦点的输入框中输入文本。
+    ///
+    /// 参数、返回值和设备要求见 [`crate::HmDriver::input_text_on_current_cursor`]。
+    pub fn input_text_on_current_cursor(&self, text: &str) -> Result<()> {
+        block_on(self.inner.input_text_on_current_cursor(text))?
     }
 
     /// 隐藏当前系统软键盘。

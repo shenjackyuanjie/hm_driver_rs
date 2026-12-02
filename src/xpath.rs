@@ -129,10 +129,22 @@ impl XPathElement {
         self.driver.long_click(self.required_center()?).await
     }
 
-    /// 先点击该控件，再调用 [`crate::HmDriver::input_text`] 输入指定文本。
+    /// 先点击该控件，再输入指定文本。
+    ///
+    /// 已知 API Level 20 及以上时使用当前焦点输入；已知旧版或版本未知时保留原
+    /// [`crate::HmDriver::input_text`] 坐标路径，以维持兼容。
     pub async fn input_text(&self, text: &str) -> Result<()> {
+        let use_current_cursor = self
+            .driver
+            .api_level()
+            .await?
+            .is_some_and(|level| level >= 20);
         self.click().await?;
-        self.driver.input_text(text).await
+        if use_current_cursor {
+            self.driver.input_text_on_current_cursor(text).await
+        } else {
+            self.driver.input_text(text).await
+        }
     }
 
     fn required_center(&self) -> Result<crate::Point> {
@@ -185,7 +197,125 @@ fn create_node<'d>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use crate::hdc::{CommandOutput, HdcRunner};
+    use crate::rpc::{ApiDialect, RpcClient};
+    use serde_json::{Value as JsonValue, json};
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+    use tokio::sync::Mutex;
+
+    fn unexpected_hdc() -> HdcRunner {
+        HdcRunner::with_test_handler(|_| panic!("不应调用 HDC"))
+    }
+
+    fn shell_hdc(command: &str) -> HdcRunner {
+        let expected = command.to_owned();
+        HdcRunner::with_test_handler(move |arguments| {
+            let arguments: Vec<_> = arguments
+                .iter()
+                .map(|argument| argument.to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(arguments, vec!["shell".to_owned(), expected.clone()]);
+            Ok(CommandOutput {
+                stdout: String::new(),
+                stderr: String::new(),
+                status: 0,
+            })
+        })
+    }
+
+    async fn scripted_driver(
+        api_level: Option<u32>,
+        responses: Vec<JsonValue>,
+        hdc: HdcRunner,
+    ) -> (HmDriver, Arc<Mutex<Vec<(String, JsonValue)>>>) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let server_calls = calls.clone();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (reader, mut writer) = stream.into_split();
+            let mut lines = BufReader::new(reader).lines();
+            for result in responses {
+                let request: JsonValue =
+                    serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                server_calls.lock().await.push((
+                    request["params"]["api"].as_str().unwrap().to_owned(),
+                    request["params"]["args"].clone(),
+                ));
+                let response = json!({
+                    "request_id": request["request_id"],
+                    "result": result,
+                    "exception": null
+                });
+                writer
+                    .write_all(serde_json::to_string(&response).unwrap().as_bytes())
+                    .await
+                    .unwrap();
+                writer.write_all(b"\n").await.unwrap();
+            }
+        });
+        let rpc = RpcClient::connect(port, Duration::from_secs(1), Duration::from_secs(1), 4096)
+            .await
+            .unwrap();
+        let mut driver = HmDriver::with_test_rpc_api_level(rpc, ApiDialect::Modern, api_level);
+        driver.with_test_hdc(hdc);
+        (driver, calls)
+    }
+
+    fn xpath_element(driver: HmDriver) -> XPathElement {
+        XPathElement {
+            driver,
+            attributes: BTreeMap::new(),
+            bounds: Some(Bounds {
+                left: 10,
+                top: 20,
+                right: 30,
+                bottom: 40,
+            }),
+        }
+    }
+
+    #[tokio::test]
+    async fn xpath_input_uses_current_cursor_on_known_api_20() {
+        let (driver, calls) = scripted_driver(
+            Some(20),
+            vec![JsonValue::Null],
+            shell_hdc("uitest uiInput text 'hello'"),
+        )
+        .await;
+        xpath_element(driver).input_text("hello").await.unwrap();
+        assert_eq!(
+            *calls.lock().await,
+            vec![("Driver.click".into(), json!([20, 30]))]
+        );
+    }
+
+    #[tokio::test]
+    async fn xpath_input_keeps_coordinate_path_for_old_and_unknown_api() {
+        for api_level in [Some(19), None] {
+            let (driver, calls) = scripted_driver(
+                api_level,
+                vec![JsonValue::Null, JsonValue::Null],
+                unexpected_hdc(),
+            )
+            .await;
+            xpath_element(driver).input_text("hello").await.unwrap();
+            assert_eq!(
+                *calls.lock().await,
+                vec![
+                    ("Driver.click".into(), json!([20, 30])),
+                    (
+                        "Driver.inputText".into(),
+                        json!([{"x": 1, "y": 1}, "hello"]),
+                    ),
+                ]
+            );
+        }
+    }
 
     #[test]
     fn xpath_supports_unicode_attributes_relative_paths_and_invalid_tags() {

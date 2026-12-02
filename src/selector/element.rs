@@ -6,7 +6,7 @@
 
 use super::Selector;
 use crate::driver::HmDriver;
-use crate::{Bounds, DriverError, Result};
+use crate::{Bounds, DriverError, InputTextMode, Result};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -467,7 +467,35 @@ impl Element {
 
     /// 向控件输入文本。
     pub async fn input_text(&self, text: &str) -> Result<()> {
-        self.operate("inputText", json!([text])).await.map(|_| ())
+        self.input_text_with_mode(text, None).await
+    }
+
+    /// 向控件输入文本，并可指定输入模式。
+    ///
+    /// 文本不能包含 NUL。指定 [`InputTextMode`] 时要求 API Level 20 及以上；
+    /// 已知版本不足返回 [`DriverError::Unsupported`]。`None` 不追加 RPC 参数。
+    pub async fn input_text_with_mode(
+        &self,
+        text: &str,
+        mode: Option<InputTextMode>,
+    ) -> Result<()> {
+        if text.contains('\0') {
+            return Err(DriverError::InvalidArgument(
+                "输入文本不能包含 NUL 字符".into(),
+            ));
+        }
+        if mode.is_some() {
+            self.driver
+                .require_api_level(20, "带模式控件文本输入")
+                .await?;
+        }
+        let mut args = vec![json!(text)];
+        if let Some(mode) = mode {
+            args.push(json!(mode));
+        }
+        self.operate("inputText", Value::Array(args))
+            .await
+            .map(|_| ())
     }
 
     /// 清除控件中的文本。
@@ -717,7 +745,7 @@ mod tests {
         dialect: ApiDialect,
         api_level: Option<u32>,
         responses: Vec<(Value, Value)>,
-    ) -> (Element, Arc<TokioMutex<Vec<String>>>) {
+    ) -> (Element, Arc<TokioMutex<Vec<(String, Value)>>>) {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let calls = Arc::new(TokioMutex::new(Vec::new()));
@@ -729,10 +757,10 @@ mod tests {
             for (result, exception) in responses {
                 let request: Value =
                     serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
-                server_calls
-                    .lock()
-                    .await
-                    .push(request["params"]["api"].as_str().unwrap().to_owned());
+                server_calls.lock().await.push((
+                    request["params"]["api"].as_str().unwrap().to_owned(),
+                    request["params"]["args"].clone(),
+                ));
                 let response = json!({
                     "request_id": request["request_id"],
                     "result": result,
@@ -768,6 +796,74 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn input_text_with_mode_controls_rpc_arguments() {
+        let (element, calls) = scripted_element(
+            ApiDialect::Modern,
+            Some(20),
+            vec![(Value::Null, Value::Null), (Value::Null, Value::Null)],
+        )
+        .await;
+
+        element.input_text_with_mode("plain", None).await.unwrap();
+        element
+            .input_text_with_mode(
+                "styled",
+                Some(InputTextMode::default().paste(false).addition(true)),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            *calls.lock().await,
+            vec![
+                ("Component.inputText".into(), json!(["plain"])),
+                (
+                    "Component.inputText".into(),
+                    json!(["styled", {"paste": false, "addition": true}]),
+                ),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn input_text_with_mode_checks_known_api_level_and_accepts_unknown() {
+        for (api_level, supported) in [(Some(19), false), (Some(20), true), (None, true)] {
+            let responses = if supported {
+                vec![(Value::Null, Value::Null)]
+            } else {
+                Vec::new()
+            };
+            let (element, calls) = scripted_element(ApiDialect::Modern, api_level, responses).await;
+            let result = element
+                .input_text_with_mode("text", Some(InputTextMode::default().paste(true)))
+                .await;
+            if supported {
+                result.unwrap();
+                assert_eq!(
+                    *calls.lock().await,
+                    vec![(
+                        "Component.inputText".into(),
+                        json!(["text", {"paste": true}]),
+                    )]
+                );
+            } else {
+                assert!(matches!(result, Err(DriverError::Unsupported(_))));
+                assert!(calls.lock().await.is_empty());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn input_text_with_mode_rejects_nul_before_rpc() {
+        let (element, calls) = scripted_element(ApiDialect::Modern, Some(20), Vec::new()).await;
+        assert!(matches!(
+            element.input_text_with_mode("a\0b", None).await,
+            Err(DriverError::InvalidArgument(_))
+        ));
+        assert!(calls.lock().await.is_empty());
+    }
+
+    #[tokio::test]
     async fn api_20_uses_get_original_text_and_attribute_reuses_it() {
         let (element, calls) = scripted_element(
             ApiDialect::Modern,
@@ -783,7 +879,10 @@ mod tests {
         );
         assert_eq!(
             *calls.lock().await,
-            vec!["Component.getOriginalText", "Component.getOriginalText"]
+            vec![
+                ("Component.getOriginalText".into(), json!([])),
+                ("Component.getOriginalText".into(), json!([])),
+            ]
         );
     }
 
@@ -797,7 +896,10 @@ mod tests {
         .await;
 
         assert_eq!(element.original_text().await.unwrap(), "0.75");
-        assert_eq!(*calls.lock().await, vec!["UiComponent.getAllProperties"]);
+        assert_eq!(
+            *calls.lock().await,
+            vec![("UiComponent.getAllProperties".into(), json!([]))]
+        );
     }
 
     #[tokio::test]
@@ -815,7 +917,10 @@ mod tests {
         assert_eq!(element.original_text().await.unwrap(), "0.9");
         assert_eq!(
             *calls.lock().await,
-            vec!["Component.getOriginalText", "Component.getAllProperties"]
+            vec![
+                ("Component.getOriginalText".into(), json!([])),
+                ("Component.getAllProperties".into(), json!([])),
+            ]
         );
     }
 

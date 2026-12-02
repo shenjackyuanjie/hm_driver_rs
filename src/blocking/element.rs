@@ -4,7 +4,7 @@
 //! 恢复后的重新定位和远端引用释放由底层句柄管理，各方法链接对应异步 API。
 
 use super::block_on;
-use crate::{Bounds, ElementInfo, Point, Result};
+use crate::{Bounds, ElementInfo, InputTextMode, Point, Result};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -250,6 +250,13 @@ impl Element {
     /// 参数、返回值和设备要求见 [`crate::Element::input_text`]。
     pub fn input_text(&self, text: &str) -> Result<()> {
         block_on(self.inner.input_text(text))?
+    }
+
+    /// 向控件输入文本，并可指定输入模式。
+    ///
+    /// 参数、返回值和设备要求见 [`crate::Element::input_text_with_mode`]。
+    pub fn input_text_with_mode(&self, text: &str, mode: Option<InputTextMode>) -> Result<()> {
+        block_on(self.inner.input_text_with_mode(text, mode))?
     }
 
     /// 清除控件中的文本。

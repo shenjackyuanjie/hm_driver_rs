@@ -644,6 +644,13 @@ impl HmDriver {
     }
 
     #[cfg(test)]
+    pub(crate) fn with_test_hdc(&mut self, hdc: HdcRunner) {
+        Arc::get_mut(&mut self.inner)
+            .expect("测试 Driver 应独占")
+            .hdc = hdc;
+    }
+
+    #[cfg(test)]
     pub(crate) fn with_test_rpc(rpc: RpcClient, dialect: ApiDialect) -> Self {
         Self::with_test_rpc_api_level(rpc, dialect, Some(9))
     }

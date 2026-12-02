@@ -150,6 +150,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn input_methods_are_exposed_by_blocking_facade() {
+        let _ = super::HmDriver::input_text_at_with_mode;
+        let _ = super::HmDriver::input_text_on_current_cursor;
+        let _ = super::HmDriver::press_key_with_mode;
+        let _ = super::HmDriver::press_key_code_with_mode;
+        let _ = super::HmDriver::move_cursor;
+        let _ = super::Element::input_text_with_mode;
+    }
+
+    #[test]
     fn blocking_wait_condition_runs_outside_tokio_context() {
         let result = wait_until(Duration::from_millis(20), Duration::from_millis(1), || {
             assert!(tokio::runtime::Handle::try_current().is_err());
