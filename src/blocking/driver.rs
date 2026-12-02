@@ -4,7 +4,7 @@
 //! Tokio runtime 同步等待完成；同步条件轮询在调用线程执行。
 //! 每个转发方法链接相应异步入口，统一说明参数、返回值、设备要求和生命周期。
 
-use super::{Element, UiWindow, XPathElement, block_on};
+use super::{BlockingDeviceLogger, Element, UiWindow, XPathElement, block_on};
 use crate::{
     AbilityInfo, AgentProfile, AgentSource, AppIdentifier, BuiltinNetworkScenario, CommandOutput,
     CursorDirection, DeviceDescriptor, DeviceInfo, DeviceSelector, DisplayDensity, DisplayRotation,
@@ -144,6 +144,15 @@ impl HmDriver {
     pub fn close(&self) -> Result<()> {
         trace!(target: "hm_driver_rs::blocking", "阻塞 HmDriver::close");
         block_on(self.inner.close())?
+    }
+
+    /// 获取设备日志抓取与检查服务。
+    ///
+    /// 参数、返回值和设备要求见 [`crate::HmDriver::device_logger`]。
+    pub fn device_logger(&self) -> BlockingDeviceLogger {
+        BlockingDeviceLogger {
+            inner: self.inner.device_logger(),
+        }
     }
 
     /// 直接调用任意 Hypium RPC API。

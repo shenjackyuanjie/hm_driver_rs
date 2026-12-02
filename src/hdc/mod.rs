@@ -9,10 +9,13 @@ mod parse;
 
 use crate::types::DeviceSerial;
 use crate::{DriverError, Result};
+use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
+#[cfg(not(test))]
+use tokio::process::Child;
 use tokio::process::Command;
 use tokio::time::timeout;
 use tracing::{debug, warn};
@@ -105,10 +108,141 @@ struct HdcRunnerInner {
     config: HdcConfig,
     #[cfg(test)]
     handler: Option<Arc<TestHandler>>,
+    #[cfg(test)]
+    process_handler: Option<Arc<TestProcessHandler>>,
 }
 
 #[cfg(test)]
 type TestHandler = dyn Fn(&[std::ffi::OsString]) -> Result<CommandOutput> + Send + Sync;
+
+#[cfg(test)]
+type TestProcessHandler = dyn Fn(&[OsString]) -> Result<MockProcessSpec> + Send + Sync;
+
+#[cfg(test)]
+pub(crate) struct MockProcessSpec {
+    pub(crate) early_exit: bool,
+    pub(crate) exit_code: i32,
+    pub(crate) terminated: Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) terminations: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+pub(crate) struct LongHdcProcess {
+    #[cfg(not(test))]
+    inner: TokioLongProcess,
+    #[cfg(test)]
+    inner: MockLongProcess,
+}
+
+#[cfg(not(test))]
+struct TokioLongProcess {
+    child: Child,
+    pid: u32,
+}
+
+#[cfg(test)]
+struct MockLongProcess {
+    early_exit: bool,
+    exit_code: i32,
+    terminated: Arc<std::sync::atomic::AtomicBool>,
+    terminations: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl LongHdcProcess {
+    pub(crate) fn try_wait(&mut self) -> std::io::Result<Option<i32>> {
+        #[cfg(test)]
+        {
+            if self.inner.early_exit
+                || self
+                    .inner
+                    .terminated
+                    .load(std::sync::atomic::Ordering::Acquire)
+            {
+                Ok(Some(self.inner.exit_code))
+            } else {
+                Ok(None)
+            }
+        }
+        #[cfg(not(test))]
+        {
+            self.inner
+                .child
+                .try_wait()
+                .map(|status| status.map(|status| status.code().unwrap_or(-1)))
+        }
+    }
+
+    pub(crate) fn terminate(&mut self) -> std::io::Result<()> {
+        #[cfg(test)]
+        {
+            self.inner
+                .terminated
+                .store(true, std::sync::atomic::Ordering::Release);
+            self.inner
+                .terminations
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(())
+        }
+        #[cfg(not(test))]
+        {
+            if self.inner.child.try_wait()?.is_some() {
+                return Ok(());
+            }
+            let pid = self.inner.pid;
+            #[cfg(windows)]
+            {
+                let status = std::process::Command::new("taskkill")
+                    .args(["/PID", &pid.to_string(), "/T", "/F"])
+                    .status()?;
+                if !status.success() {
+                    self.inner.child.start_kill()?;
+                }
+            }
+            #[cfg(unix)]
+            {
+                let status = std::process::Command::new("kill")
+                    .arg("-TERM")
+                    .arg("--")
+                    .arg(format!("-{pid}"))
+                    .status()?;
+                if !status.success() {
+                    self.inner.child.start_kill()?;
+                }
+            }
+            #[cfg(not(any(windows, unix)))]
+            {
+                self.inner.child.start_kill()?;
+            }
+            Ok(())
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mock(spec: MockProcessSpec) -> Self {
+        Self {
+            inner: MockLongProcess {
+                early_exit: spec.early_exit,
+                exit_code: spec.exit_code,
+                terminated: spec.terminated,
+                terminations: spec.terminations,
+            },
+        }
+    }
+}
+
+#[cfg(not(test))]
+impl Drop for TokioLongProcess {
+    fn drop(&mut self) {
+        let _ = self.child.start_kill();
+    }
+}
+
+#[cfg(test)]
+impl Drop for MockLongProcess {
+    fn drop(&mut self) {
+        self.terminated
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+}
 
 impl HdcRunner {
     #[cfg(test)]
@@ -139,6 +273,8 @@ impl HdcRunner {
                 config,
                 #[cfg(test)]
                 handler: None,
+                #[cfg(test)]
+                process_handler: None,
             }),
         })
     }
@@ -152,12 +288,78 @@ impl HdcRunner {
                 config: self.inner.config.clone(),
                 #[cfg(test)]
                 handler: self.inner.handler.clone(),
+                #[cfg(test)]
+                process_handler: self.inner.process_handler.clone(),
             }),
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_test_process_handler(
+        mut self,
+        handler: impl Fn(&[OsString]) -> Result<MockProcessSpec> + Send + Sync + 'static,
+    ) -> Self {
+        Arc::get_mut(&mut self.inner).unwrap().process_handler = Some(Arc::new(handler));
+        self
+    }
+
     pub fn agent_timeout(&self) -> Duration {
         self.inner.config.agent_timeout
+    }
+
+    pub(crate) fn spawn_long<I, S>(&self, arguments: I) -> Result<LongHdcProcess>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        let arguments: Vec<OsString> = arguments
+            .into_iter()
+            .map(|argument| argument.as_ref().to_owned())
+            .collect();
+        #[cfg(test)]
+        {
+            let Some(handler) = &self.inner.process_handler else {
+                return Err(DriverError::Unsupported(
+                    "测试未配置长期 HDC 进程后端".into(),
+                ));
+            };
+            let mut full_arguments = Vec::new();
+            if let Some((host, port)) = &self.inner.server {
+                full_arguments.push(OsString::from("-s"));
+                full_arguments.push(OsString::from(format!("{host}:{port}")));
+            }
+            if let Some(serial) = &self.inner.serial {
+                full_arguments.push(OsString::from("-t"));
+                full_arguments.push(OsString::from(serial.expose_secret()));
+            }
+            full_arguments.extend(arguments);
+            let spec = handler(&full_arguments)?;
+            Ok(LongHdcProcess::mock(spec))
+        }
+        #[cfg(not(test))]
+        {
+            let mut command = Command::new(&self.inner.executable);
+            command.kill_on_drop(true);
+            command.stdout(Stdio::null()).stderr(Stdio::null());
+            if let Some((host, port)) = &self.inner.server {
+                command.arg("-s").arg(format!("{host}:{port}"));
+            }
+            if let Some(serial) = &self.inner.serial {
+                command.arg("-t").arg(serial.expose_secret());
+            }
+            command.args(arguments);
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::CommandExt as _;
+                command.as_std_mut().process_group(0);
+            }
+            debug!(target: "hm_driver_rs::hdc", command = ?command, "启动长期 HDC 进程");
+            let child = command.spawn().map_err(DriverError::HdcSpawn)?;
+            let pid = child.id().expect("已启动进程必须有 PID");
+            Ok(LongHdcProcess {
+                inner: TokioLongProcess { child, pid },
+            })
+        }
     }
 
     async fn run<I, S>(&self, arguments: I, duration: Duration) -> Result<CommandOutput>

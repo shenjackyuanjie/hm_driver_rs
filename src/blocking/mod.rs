@@ -39,6 +39,7 @@
 mod driver;
 /// 元素（`Element`）的同步操作封装。
 mod element;
+mod logger;
 mod window;
 /// XPath 相关扩展与元素查找的同步封装。
 mod xpath;
@@ -51,6 +52,8 @@ mod xpath;
 pub use driver::{HmDriver, HmDriverBuilder};
 /// UI 控件的同步操作封装。
 pub use element::Element;
+/// 设备日志服务的同步操作封装。
+pub use logger::BlockingDeviceLogger;
 /// 窗口对象的同步操作封装。
 pub use window::UiWindow;
 /// 单个 XPath 查询结果快照的同步操作封装。

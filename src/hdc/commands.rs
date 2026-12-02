@@ -75,6 +75,15 @@ impl HdcRunner {
         .await
     }
 
+    pub(crate) async fn connector_timeout(
+        &self,
+        command: &str,
+        duration: Duration,
+    ) -> Result<CommandOutput> {
+        let arguments: Vec<OsString> = command.split_whitespace().map(OsString::from).collect();
+        self.run(arguments, duration).await
+    }
+
     pub async fn send_file(&self, local: &Path, remote: &str) -> Result<CommandOutput> {
         debug!(target: "hm_driver_rs::hdc::commands", local = %local.display(), remote, "发送文件");
         self.run(

@@ -10,16 +10,20 @@
 //! - [`events`]：一次性 Toast/UI 事件监听。
 //! - [`window`]：窗口定位与当前窗口尺寸。
 //! - [`system`]：剪贴板、显示模式、时间/时区、字体与网络模拟。
+//! - [`logger`]：设备 hilog 日志抓取、清理与内容检查。
 
 mod app;
 mod device;
 mod events;
 mod files;
 mod input;
+mod logger;
 mod query;
 mod session;
 mod system;
 mod window;
+
+pub use logger::DeviceLogger;
 
 #[cfg(test)]
 mod tests;
@@ -33,7 +37,7 @@ use serde_json::{Value, json};
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::Mutex;
 use tracing::{debug, info, trace, warn};
@@ -182,6 +186,7 @@ impl HmDriverBuilder {
                     api_level: probe.api_level,
                 }),
                 network_session: Mutex::new(system::ManagedNetworkState::Idle),
+                logger: StdMutex::new(Weak::new()),
                 cleaner: StdMutex::new(Vec::new()),
                 generation: AtomicU64::new(1),
                 ui_event_listening: AtomicBool::new(false),
@@ -228,6 +233,7 @@ pub(crate) struct HmDriverInner {
     config: DriverConfig,
     state: Mutex<SessionState>,
     network_session: Mutex<system::ManagedNetworkState>,
+    logger: StdMutex<Weak<Mutex<logger::LoggerState>>>,
     cleaner: StdMutex<Vec<QueuedReference>>,
     generation: AtomicU64,
     ui_event_listening: AtomicBool,
@@ -490,7 +496,7 @@ impl HmDriver {
 
     /// 主动关闭共享会话并等待资源清理。
     ///
-    /// 先处理已排队的远端引用，再关闭 RPC、移除驱动创建的转发；
+    /// 先停止设备日志任务并处理已排队的远端引用，再关闭 RPC、移除驱动创建的转发；
     /// [`DriverConfig::kill_daemon_on_close`] 为 `true` 时还会停止 singleness daemon。
     /// 自定义 [`forward`](Self::forward) 由调用方移除，系统设置和网络场景由调用方恢复。
     /// 清理错误会返回给调用方，会话仍标记为关闭；再次关闭返回 `Ok(())`。
@@ -498,10 +504,11 @@ impl HmDriver {
     /// [`DriverError::DriverClosed`] 或 [`DriverError::SessionInvalid`]。
     pub async fn close(&self) -> Result<()> {
         debug!(target: "hm_driver_rs::driver", "关闭会话");
+        let logger_error = self.stop_device_logger().await.err();
         let cleaner_error = self.flush_cleaner(true).await.err();
         let mut state = self.inner.state.lock().await;
         if state.closed {
-            return Ok(());
+            return logger_error.map_or(Ok(()), Err);
         }
         if let Some(rpc) = state.rpc.take() {
             rpc.invalidate();
@@ -518,7 +525,11 @@ impl HmDriver {
             None
         };
         state.closed = true;
-        match cleaner_error.or(forward_error).or(daemon_error) {
+        match cleaner_error
+            .or(forward_error)
+            .or(daemon_error)
+            .or(logger_error)
+        {
             Some(error) => Err(error),
             None => Ok(()),
         }
@@ -698,6 +709,7 @@ impl HmDriver {
                     api_level,
                 }),
                 network_session: Mutex::new(system::ManagedNetworkState::Idle),
+                logger: StdMutex::new(Weak::new()),
                 cleaner: StdMutex::new(Vec::new()),
                 generation: AtomicU64::new(1),
                 ui_event_listening: AtomicBool::new(false),

@@ -76,7 +76,7 @@ pub mod blocking;
 
 pub use agent::{AgentProfile, AgentResolver, AgentSource, CompatibilityStatus, HarmonyTransport};
 pub use catalog::AgentCatalog;
-pub use driver::{HmDriver, HmDriverBuilder};
+pub use driver::{DeviceLogger, HmDriver, HmDriverBuilder};
 pub use error::{DriverError, Result};
 pub use gesture::{Gesture, GesturePath};
 pub use hdc::{CommandOutput, HdcConfig};
