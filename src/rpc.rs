@@ -85,16 +85,19 @@ struct InFlightGuard<'a> {
 }
 
 impl<'a> InFlightGuard<'a> {
+    /// 创建在途调用守卫，记录会话有效性标志并初始化为 armed；不在此时发送请求。
     fn new(valid: &'a AtomicBool) -> Self {
         Self { valid, armed: true }
     }
 
+    /// 标记本次调用已正常结束，阻止 Drop 把会话标记为失效。
     fn disarm(&mut self) {
         self.armed = false;
     }
 }
 
 impl Drop for InFlightGuard<'_> {
+    /// 在守卫仍 armed 时将会话标记为失效，避免取消或异常留下未知响应边界。
     fn drop(&mut self) {
         if self.armed {
             self.valid.store(false, Ordering::Release);
@@ -113,6 +116,7 @@ struct RpcResponse {
 }
 
 impl RpcClient {
+    /// 连接本机指定 RPC 端口并创建客户端；connect_timeout 控制建连，rpc_timeout 作为后续默认请求超时，max_frame_size 限制帧大小；失败返回 RPC 连接、I/O 或超时错误。
     pub async fn connect(
         port: u16,
         connect_timeout: Duration,
@@ -141,20 +145,24 @@ impl RpcClient {
         })
     }
 
+    /// 返回 RPC 传输当前是否可用；仅读取原子状态，不执行 I/O。
     pub fn is_valid(&self) -> bool {
         self.inner.valid.load(Ordering::Acquire)
     }
 
+    /// 将会话标记为失效，后续调用返回 SessionInvalid；不主动关闭 socket。
     pub fn invalidate(&self) {
         debug!(target: "hm_driver_rs::rpc", "RPC 会话已失效");
         self.inner.valid.store(false, Ordering::Release);
     }
 
+    /// 使用客户端默认超时调用 api；this 为可选远端引用，args 为 JSON 参数，返回原始结果或 RPC、协议错误。
     pub async fn call(&self, api: &str, this: Option<&str>, args: Value) -> Result<Value> {
         self.call_with_timeout(api, this, args, self.inner.timeout)
             .await
     }
 
+    /// 在 request_timeout 内串行调用 api 并返回原始结果；超时或非 Hypium 错误会使会话失效，Hypium 异常保留会话。
     pub async fn call_with_timeout(
         &self,
         api: &str,
@@ -249,6 +257,7 @@ impl RpcClient {
     }
 }
 
+/// 从连接缓冲区读取一行 RPC 帧并保留剩余数据；超大帧或读取失败返回 Protocol 或 RpcIo。
 async fn read_frame(connection: &mut RpcConnection, max_frame_size: usize) -> Result<Vec<u8>> {
     loop {
         if let Some(index) = connection.buffer.iter().position(|byte| *byte == b'\n') {

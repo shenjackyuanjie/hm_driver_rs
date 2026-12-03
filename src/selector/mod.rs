@@ -33,6 +33,7 @@ pub enum MatchPattern {
 }
 
 impl MatchPattern {
+    /// 把 MatchPattern 编码为远端 On/By API 的 [value, mode] 数组，不执行查询。
     fn argument(&self) -> Value {
         let (value, mode) = match self {
             Self::Equals(value) => (value, 0),
@@ -60,6 +61,7 @@ impl MatchPattern {
         self.matches_with(actual, expected)
     }
 
+    /// 按当前模式用 expected 匹配 actual；正则非法返回 InvalidArgument，其他模式直接返回 bool。
     pub(crate) fn matches_with(&self, actual: &str, expected: &str) -> Result<bool> {
         match self {
             Self::Equals(_) => Ok(actual == expected),
@@ -80,12 +82,14 @@ impl MatchPattern {
 }
 
 impl From<&str> for MatchPattern {
+    /// 把借用字符串转为 Equals 精确匹配模式，不发生设备请求。
     fn from(value: &str) -> Self {
         Self::Equals(value.to_owned())
     }
 }
 
 impl From<String> for MatchPattern {
+    /// 把拥有字符串转为 Equals 精确匹配模式，不发生设备请求。
     fn from(value: String) -> Self {
         Self::Equals(value)
     }
@@ -111,6 +115,8 @@ enum SelectorCondition {
 ///
 /// 条件以 AND 组合，重复属性条件也会追加；`&str` 和 `String` 自动转为精确匹配。
 /// 默认选择匹配列表的第 `0` 项，全部查询忽略索引。构造只保存条件，定位时执行查询。
+/// 所有条件方法都消费并返回 `Self`，不会发送设备请求；非法正则等错误在查询或
+/// 主机匹配时返回。
 ///
 /// ```
 /// use hm_driver_rs::{MatchPattern, Selector};
@@ -255,18 +261,21 @@ impl Selector {
         self
     }
 
+    /// 追加字符串属性条件并返回 Selector；name 为属性名，pattern 为匹配规则，不执行查询。
     fn string(mut self, name: &'static str, pattern: MatchPattern) -> Self {
         self.conditions
             .push(SelectorCondition::String { name, pattern });
         self
     }
 
+    /// 追加布尔属性条件并返回 Selector；不执行查询。
     fn boolean(mut self, name: &'static str, value: bool) -> Self {
         self.conditions
             .push(SelectorCondition::Boolean { name, value });
         self
     }
 
+    /// 按方言顺序调用 On/By 构建远端选择器并返回最终引用；中间引用排队清理，RPC 或协议错误返回。
     pub(crate) async fn build_remote(&self, driver: &HmDriver) -> Result<String> {
         trace!(target: "hm_driver_rs::selector", conditions = self.conditions.len(), "构建远端选择器");
         let dialect = driver.dialect().await?;
@@ -308,10 +317,12 @@ impl Selector {
         Ok(current)
     }
 
+    /// 返回选择器配置的匹配索引，不执行查询。
     pub(crate) fn selected_index(&self) -> usize {
         self.index
     }
 
+    /// 在主机 UiNode 快照上按条件匹配并返回 bool；非法正则或不支持的关系条件返回错误。
     pub(crate) fn matches_node(&self, node: &crate::UiNode) -> Result<bool> {
         for condition in &self.conditions {
             let matched = match condition {
@@ -345,6 +356,7 @@ impl Selector {
     }
 }
 
+/// 按 API 方言映射属性名；旧版 id/key 统一为 key，其他名称原样返回。
 fn mapped_attribute(dialect: ApiDialect, name: &'static str) -> &'static str {
     match (dialect, name) {
         (ApiDialect::Legacy, "id" | "key") => "key",

@@ -21,6 +21,18 @@ struct WindowState {
 /// 未找到返回 [`DriverError::WindowNotFound`]。属性和动作均发送 RPC；设备响应
 /// 类型错误返回 [`DriverError::Protocol`]，其他通信或 Hypium 错误原样返回。
 /// 释放句柄时将远端引用排入 Driver 清理队列。
+///
+/// ```no_run
+/// use hm_driver_rs::{DriverError, HmDriver, WindowFilter};
+///
+/// # async fn example(driver: &HmDriver) -> hm_driver_rs::Result<()> {
+/// let window = driver
+///     .find_window(&WindowFilter::new().title("设置"))
+///     .await?
+///     .ok_or(DriverError::WindowNotFound)?;
+/// window.focus().await
+/// # }
+/// ```
 pub struct UiWindow {
     driver: HmDriver,
     filter: WindowFilter,
@@ -28,6 +40,7 @@ pub struct UiWindow {
 }
 
 impl std::fmt::Debug for UiWindow {
+    /// 输出 UiWindow 的过滤条件调试信息，不访问设备。
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("UiWindow")
             .field("filter", &self.filter)
@@ -36,6 +49,7 @@ impl std::fmt::Debug for UiWindow {
 }
 
 impl UiWindow {
+    /// 用 Driver、过滤器、远端引用和代际构造窗口句柄，不执行 RPC。
     pub(crate) fn new(
         driver: HmDriver,
         filter: WindowFilter,
@@ -52,6 +66,7 @@ impl UiWindow {
         }
     }
 
+    /// 返回当前代际窗口引用；代际变化时按过滤器重新定位，缺失返回 WindowNotFound。
     async fn reference(&self) -> Result<String> {
         let generation = self.driver.generation();
         {
@@ -73,6 +88,7 @@ impl UiWindow {
         Ok(reference)
     }
 
+    /// 按方言调用 UiWindow 方法并返回 JSON；引用、会话或 RPC 错误原样返回。
     async fn operate(&self, method: &str, args: Value) -> Result<Value> {
         trace!(target: "hm_driver_rs::window", method, "窗口操作");
         let reference = self.reference().await?;
@@ -87,6 +103,8 @@ impl UiWindow {
     }
 
     /// 获取窗口所属应用包名。
+    ///
+    /// 返回当前窗口的 bundle 名称；响应不是字符串时返回 [`DriverError::Protocol`]。
     pub async fn bundle_name(&self) -> Result<String> {
         value_string(
             self.operate("getBundleName", json!([])).await?,
@@ -104,6 +122,8 @@ impl UiWindow {
     }
 
     /// 获取窗口标题。
+    ///
+    /// 返回当前窗口标题；响应不是字符串时返回 [`DriverError::Protocol`]。
     pub async fn title(&self) -> Result<String> {
         value_string(self.operate("getTitle", json!([])).await?, "title")
     }
@@ -140,6 +160,8 @@ impl UiWindow {
     }
 
     /// 让窗口获得焦点。
+    ///
+    /// 修改设备窗口焦点；成功返回 `()`，RPC 或设备拒绝操作时返回对应错误。
     pub async fn focus(&self) -> Result<()> {
         self.operate("focus", json!([])).await.map(|_| ())
     }
@@ -174,16 +196,22 @@ impl UiWindow {
     }
 
     /// 最大化窗口。
+    ///
+    /// 修改设备窗口显示模式；成功返回 `()`，RPC 或设备拒绝操作时返回对应错误。
     pub async fn maximize(&self) -> Result<()> {
         self.operate("maximize", json!([])).await.map(|_| ())
     }
 
     /// 最小化窗口。
+    ///
+    /// 修改设备窗口显示状态；成功返回 `()`，RPC 或设备拒绝操作时返回对应错误。
     pub async fn minimize(&self) -> Result<()> {
         self.operate("minimize", json!([])).await.map(|_| ())
     }
 
     /// 恢复窗口之前的显示模式。
+    ///
+    /// 修改设备窗口显示状态；成功返回 `()`，RPC 或设备拒绝操作时返回对应错误。
     pub async fn resume(&self) -> Result<()> {
         self.operate("resume", json!([])).await.map(|_| ())
     }
@@ -197,6 +225,7 @@ impl UiWindow {
 }
 
 impl Drop for UiWindow {
+    /// 把窗口远端引用加入 Driver 批量清理队列，不直接发送 RPC。
     fn drop(&mut self) {
         if let Ok(state) = self.state.lock()
             && let Some(reference) = &state.remote_reference
@@ -207,6 +236,7 @@ impl Drop for UiWindow {
     }
 }
 
+/// 把窗口属性 JSON 值提取为字符串；类型错误返回 Protocol。
 fn value_string(value: Value, name: &str) -> Result<String> {
     value
         .as_str()
@@ -214,12 +244,14 @@ fn value_string(value: Value, name: &str) -> Result<String> {
         .ok_or_else(|| DriverError::Protocol(format!("窗口属性 {name} 不是字符串")))
 }
 
+/// 把窗口属性 JSON 值提取为布尔值；类型错误返回 Protocol。
 fn value_bool(value: Value, name: &str) -> Result<bool> {
     value
         .as_bool()
         .ok_or_else(|| DriverError::Protocol(format!("窗口属性 {name} 不是布尔值")))
 }
 
+/// 判断窗口 API 错误是否表示方法不存在或未定义，用于 isActive 回退。
 fn is_method_not_found(message: &str) -> bool {
     let message = message.to_ascii_lowercase();
     message.contains("method") && (message.contains("not found") || message.contains("undefined"))

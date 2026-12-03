@@ -97,6 +97,7 @@ impl UiNode {
         self.find_ref(&predicate)
     }
 
+    /// 深度优先遍历当前节点及子节点，返回首个满足 predicate 的借用；无匹配返回 None。
     fn find_ref(&self, predicate: &impl Fn(&UiNode) -> bool) -> Option<&UiNode> {
         if predicate(self) {
             return Some(self);
@@ -141,6 +142,7 @@ impl UiNode {
         Ok(result)
     }
 
+    /// 按 Selector 条件递归收集匹配节点到 result；非法正则或不支持的本地关系条件返回错误。
     fn collect_selector<'a>(
         &'a self,
         selector: &crate::Selector,
@@ -232,6 +234,7 @@ impl UiNode {
         matched.bounds().map(|_| matched)
     }
 
+    /// 深度优先查找 predicate 节点并维护 path 层级索引；返回节点及路径克隆，无匹配返回 None。
     fn find_hierarchy_ref<'a>(
         &'a self,
         predicate: &impl Fn(&UiNode) -> bool,
@@ -318,6 +321,7 @@ impl UiNode {
         Self::from_layout_json(serde_json::from_reader(file)?)
     }
 
+    /// 按深度优先顺序把满足 predicate 的节点借用追加到 result，不执行设备请求。
     fn collect_all<'a>(
         &'a self,
         predicate: &impl Fn(&UiNode) -> bool,
@@ -347,6 +351,7 @@ impl UiNode {
         serde_json::from_value(root).map_err(DriverError::Json)
     }
 
+    /// 汇总 extra 与 attributes 为字符串快照，跳过子节点字段并清理 XML 非法字符。
     pub(crate) fn attribute_snapshot(&self) -> BTreeMap<String, String> {
         let mut result = BTreeMap::new();
         for (key, value) in self.extra.iter().chain(self.attributes.iter()) {
@@ -361,6 +366,7 @@ impl UiNode {
     }
 }
 
+/// 把 /0/1 形式路径解析为 usize 索引列表；空段忽略，非法段返回 InvalidArgument。
 fn parse_hierarchy_path(path: &str) -> Result<Vec<usize>> {
     path.split('/')
         .filter(|segment| !segment.is_empty())
@@ -372,6 +378,7 @@ fn parse_hierarchy_path(path: &str) -> Result<Vec<usize>> {
         .collect()
 }
 
+/// 解析类型路径段及可选 [n] 索引；省略索引为 0，格式或索引非法返回 InvalidArgument。
 fn parse_type_segment(segment: &str) -> Result<(&str, usize)> {
     if let Some(prefix) = segment.strip_suffix(']')
         && let Some((node_type, index)) = prefix.rsplit_once('[')
@@ -392,6 +399,7 @@ fn parse_type_segment(segment: &str) -> Result<(&str, usize)> {
     Ok((segment, 0))
 }
 
+/// 移除 XML 1.0 不允许的控制字符，保留制表符、换行和回车；返回清理后的字符串。
 pub(crate) fn sanitize_xml_text(value: &str) -> String {
     value
         .chars()
@@ -402,6 +410,7 @@ pub(crate) fn sanitize_xml_text(value: &str) -> String {
         .collect()
 }
 
+/// 把 JSON 字符串、布尔、数值、数组和对象转为字符串；Null 返回 None。
 fn value_to_string(value: &Value) -> Option<String> {
     match value {
         Value::Null => None,

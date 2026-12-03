@@ -40,6 +40,9 @@ pub struct GesturePath {
 
 impl GesturePath {
     /// 创建一个新的手势路径，从指定位置开始并保持指定时长。
+    ///
+    /// `position` 在注入时按当前显示尺寸解析；`hold` 须大于零且不超过 60 秒。
+    /// 返回包含起点步骤的路径，非法时长返回 [`DriverError::InvalidGesture`]。
     pub fn new(position: Position, hold: Duration) -> Result<Self> {
         trace!(target: "hm_driver_rs::gesture", ?position, ?hold, "手势路径起点");
         validate_duration(hold)?;
@@ -49,6 +52,9 @@ impl GesturePath {
     }
 
     /// 在当前路径上添加一个移动到指定位置的步骤，动画持续时长为 `duration`。
+    ///
+    /// 返回追加步骤后的新路径；`duration` 须大于零且不超过 60 秒，否则返回
+    /// [`DriverError::InvalidGesture`]。
     pub fn move_to(mut self, position: Position, duration: Duration) -> Result<Self> {
         trace!(target: "hm_driver_rs::gesture", ?position, ?duration, "手势路径移动到");
         validate_duration(duration)?;
@@ -57,6 +63,9 @@ impl GesturePath {
     }
 
     /// 在当前路径上添加一个暂停步骤，在当前位置保持指定时长。
+    ///
+    /// 返回追加步骤后的新路径；`duration` 须大于零且不超过 60 秒，否则返回
+    /// [`DriverError::InvalidGesture`]。
     pub fn pause(mut self, duration: Duration) -> Result<Self> {
         trace!(target: "hm_driver_rs::gesture", ?duration, "手势路径暂停");
         validate_duration(duration)?;
@@ -89,6 +98,8 @@ pub struct Gesture {
 
 impl Gesture {
     /// 创建一个新手势，包含指定的单根手指轨迹。
+    ///
+    /// 返回使用默认采样间隔 50 毫秒和注入速度 2000 的手势，不执行设备操作。
     pub fn new(path: GesturePath) -> Self {
         trace!(target: "hm_driver_rs::gesture", "新手势");
         Self {
@@ -139,10 +150,12 @@ impl Gesture {
         Ok(self)
     }
 
+    /// 返回当前手势注入速度，不执行采样或设备操作。
     pub(crate) fn injection_speed_value(&self) -> u32 {
         self.injection_speed
     }
 
+    /// 按 display_size 解析并采样所有手指轨迹，补齐到相同点数并返回编码矩阵；坐标、时长或点数非法返回 InvalidGesture。
     pub(crate) fn compile(&self, display_size: DisplaySize) -> Result<Vec<Vec<EncodedPoint>>> {
         let sample_millis = u32::try_from(self.sample_interval.as_millis())
             .map_err(|_| DriverError::InvalidGesture("采样间隔超出范围".into()))?;
@@ -183,6 +196,7 @@ pub(crate) struct EncodedPoint {
 }
 
 impl EncodedPoint {
+    /// 把点横坐标与毫秒间隔编码为单列 i32；超出 i32 范围返回 InvalidGesture。
     pub(crate) fn encoded_x(self) -> Result<i32> {
         let value = i64::from(self.point.x) + 65_536_i64 * i64::from(self.interval_millis);
         i32::try_from(value)
@@ -190,6 +204,7 @@ impl EncodedPoint {
     }
 }
 
+/// 把单根轨迹的起点、移动和暂停采样为 EncodedPoint 列表；坐标或时长错误返回。
 fn compile_path(
     path: &GesturePath,
     display: DisplaySize,
@@ -250,6 +265,7 @@ fn compile_path(
     Ok(points)
 }
 
+/// 校验单个轨迹步骤时长大于 0 且不超过 60 秒；非法返回 InvalidGesture。
 fn validate_duration(duration: Duration) -> Result<()> {
     if duration.is_zero() || duration > Duration::from_secs(60) {
         Err(DriverError::InvalidGesture(
@@ -260,11 +276,13 @@ fn validate_duration(duration: Duration) -> Result<()> {
     }
 }
 
+/// 把 Duration 转为 u32 毫秒，溢出返回 InvalidGesture。
 fn duration_millis(duration: Duration) -> Result<u32> {
     u32::try_from(duration.as_millis())
         .map_err(|_| DriverError::InvalidGesture("轨迹步骤时长超出范围".into()))
 }
 
+/// 按 sample_millis 把时长划分为采样段数，至少 1；时长溢出返回 InvalidGesture。
 fn sample_count(duration: Duration, sample_millis: u32) -> Result<u32> {
     let millis = duration_millis(duration)?;
     Ok((millis / sample_millis).max(1))

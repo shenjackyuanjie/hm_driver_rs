@@ -85,6 +85,7 @@ pub(crate) struct UitestVersion([u32; 4]);
 impl FromStr for UitestVersion {
     type Err = DriverError;
 
+    /// 解析四段数字 UITest 版本并去除首尾空白；段数、字符或整数溢出返回 InvalidUitestVersion。
     fn from_str(value: &str) -> Result<Self> {
         let value = value.trim();
         let parts: Vec<_> = value.split('.').collect();
@@ -158,6 +159,7 @@ impl AgentResolver {
     }
 }
 
+/// 把设备架构字符串标准化为 x86_64 或 arm64；无法识别返回 UnsupportedArchitecture。
 fn normalize_architecture(value: &str) -> Result<&'static str> {
     let value = value.trim().to_ascii_lowercase();
     if value.contains("x86_64") {
@@ -169,6 +171,7 @@ fn normalize_architecture(value: &str) -> Result<&'static str> {
     }
 }
 
+/// 按 AgentSource 校验目录 Agent 或物化内嵌 Agent，返回可用主机路径；文件、校验或 feature 错误直接返回。
 pub(crate) async fn materialize_agent(
     source: &AgentSource,
     profile: &AgentProfile,
@@ -189,6 +192,7 @@ pub(crate) async fn materialize_agent(
     }
 }
 
+/// 校验内嵌字节并写入按 SHA-256 命名的本机缓存，返回缓存路径；未启用 feature、缓存目录或 I/O 错误返回对应错误。
 async fn materialize_embedded(profile: &AgentProfile) -> Result<PathBuf> {
     #[cfg(not(feature = "embedded-agents"))]
     {
@@ -229,6 +233,7 @@ async fn materialize_embedded(profile: &AgentProfile) -> Result<PathBuf> {
     }
 }
 
+/// 异步读取 path 并验证大小与 SHA-256；文件不存在返回 AgentNotFound，读取失败返回 Io，校验失败返回 AgentVerification。
 async fn verify_file(path: &Path, profile: &AgentProfile) -> Result<()> {
     if !fs::try_exists(path).await.unwrap_or(false) {
         warn!(target: "hm_driver_rs::agent", path = %path.display(), "Agent 文件不存在");
@@ -242,6 +247,7 @@ async fn verify_file(path: &Path, profile: &AgentProfile) -> Result<()> {
     result
 }
 
+/// 按 AgentProfile 校验字节长度和 SHA-256；不匹配返回 AgentVerification。
 fn verify_bytes(bytes: &[u8], profile: &AgentProfile) -> Result<()> {
     if bytes.len() as u64 != profile.size {
         warn!(target: "hm_driver_rs::agent", expected = profile.size, actual = bytes.len(), "Agent 大小不匹配");
@@ -264,6 +270,7 @@ fn verify_bytes(bytes: &[u8], profile: &AgentProfile) -> Result<()> {
     Ok(())
 }
 
+/// 按文件名返回编译期内嵌 Agent 字节；未知文件名返回 None。
 #[cfg(feature = "embedded-agents")]
 fn embedded_bytes(file_name: &str) -> Option<&'static [u8]> {
     match file_name {

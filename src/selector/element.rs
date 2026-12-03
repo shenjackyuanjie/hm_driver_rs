@@ -27,6 +27,19 @@ struct ElementState {
 ///
 /// 类型化属性响应不符合预期时返回 [`DriverError::Protocol`]；通信和设备异常原样返回。
 /// 本地快照查询请使用 [`crate::UiNode`] 或 [`crate::XPathElement`]。
+///
+/// ```no_run
+/// use hm_driver_rs::{DriverError, HmDriver, Selector};
+///
+/// # async fn example(driver: &HmDriver) -> hm_driver_rs::Result<()> {
+/// let element = driver
+///     .find(&Selector::new().text("确定"))
+///     .await?
+///     .ok_or(DriverError::ElementNotFound)?;
+/// assert_eq!(element.text().await?, "确定");
+/// element.click().await
+/// # }
+/// ```
 pub struct Element {
     driver: HmDriver,
     selector: Selector,
@@ -72,6 +85,7 @@ pub struct ElementInfo {
 }
 
 impl std::fmt::Debug for Element {
+    /// 输出 Element 的选择器和索引调试信息，不访问设备。
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Element")
             .field("selector", &self.selector)
@@ -81,6 +95,7 @@ impl std::fmt::Debug for Element {
 }
 
 impl Element {
+    /// 用 Driver、Selector、索引、远端引用和代际构造控件句柄，不执行 RPC。
     pub(crate) fn new(
         driver: HmDriver,
         selector: Selector,
@@ -99,6 +114,7 @@ impl Element {
         }
     }
 
+    /// 返回当前代际的远端引用；代际变化时按 Selector 重新定位并在缺失时返回 ElementNotFound。
     async fn reference(&self) -> Result<String> {
         trace!(target: "hm_driver_rs::element", "解析元素引用");
         let generation = self.driver.generation();
@@ -126,6 +142,7 @@ impl Element {
         Ok(reference)
     }
 
+    /// 按方言调用 Component 方法并返回 JSON；解析引用、会话或 RPC 错误原样返回。
     async fn operate(&self, method: &str, args: Value) -> Result<Value> {
         trace!(target: "hm_driver_rs::element", method = %method, "元素操作");
         let reference = self.reference().await?;
@@ -560,6 +577,7 @@ impl Element {
         self.scroll_search_raw(selector, options).await
     }
 
+    /// 构建 Selector 并在控件上执行 scrollSearch，返回新 Element 或 None；选择器引用排队清理，协议错误返回。
     async fn scroll_search_raw(
         &self,
         selector: &Selector,
@@ -677,6 +695,7 @@ impl Element {
 }
 
 impl Drop for Element {
+    /// 把仍持有的远端引用加入 Driver 批量清理队列，不直接发送 RPC。
     fn drop(&mut self) {
         if let Ok(state) = self.state.lock()
             && let Some(reference) = &state.remote_reference
@@ -687,6 +706,7 @@ impl Drop for Element {
     }
 }
 
+/// 校验捏合比例为大于 0 的有限数；非法返回 InvalidCoordinate。
 fn validate_scale(scale: f64) -> Result<()> {
     if scale.is_finite() && scale > 0.0 {
         Ok(())
@@ -695,6 +715,7 @@ fn validate_scale(scale: f64) -> Result<()> {
     }
 }
 
+/// 校验操作速度在 200..=40000；非法返回 InvalidArgument。
 fn validate_operation_speed(speed: u32) -> Result<()> {
     if (200..=40_000).contains(&speed) {
         Ok(())
@@ -705,6 +726,7 @@ fn validate_operation_speed(speed: u32) -> Result<()> {
     }
 }
 
+/// 把 JSON 值提取为字符串；类型不符返回 Protocol。
 fn value_string(value: Value, name: &str) -> Result<String> {
     value
         .as_str()
@@ -712,12 +734,14 @@ fn value_string(value: Value, name: &str) -> Result<String> {
         .ok_or_else(|| DriverError::Protocol(format!("控件属性 {name} 不是字符串")))
 }
 
+/// 把 JSON 值提取为布尔值；类型不符返回 Protocol。
 fn value_bool(value: Value, name: &str) -> Result<bool> {
     value
         .as_bool()
         .ok_or_else(|| DriverError::Protocol(format!("控件属性 {name} 不是布尔值")))
 }
 
+/// 从属性集合读取 originalText；字段缺失返回 Unsupported，类型错误返回 Protocol。
 fn original_text_from_properties(properties: BTreeMap<String, Value>) -> Result<String> {
     let Some(value) = properties.get("originalText") else {
         return Err(DriverError::Unsupported(
@@ -727,6 +751,7 @@ fn original_text_from_properties(properties: BTreeMap<String, Value>) -> Result<
     value_string(value.clone(), "originalText")
 }
 
+/// 判断错误消息是否表示方法不存在或未定义，用于回退。
 fn is_method_not_found(message: &str) -> bool {
     let message = message.to_ascii_lowercase();
     message.contains("method") && (message.contains("not found") || message.contains("undefined"))

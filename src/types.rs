@@ -29,6 +29,7 @@ impl DeviceSerial {
 }
 
 impl PartialEq for DeviceSerial {
+    /// 比较两个设备序列号的明文值，返回 bool；输出和日志仍保持脱敏。
     fn eq(&self, other: &Self) -> bool {
         self.expose_secret() == other.expose_secret()
     }
@@ -37,12 +38,14 @@ impl PartialEq for DeviceSerial {
 impl Eq for DeviceSerial {}
 
 impl fmt::Debug for DeviceSerial {
+    /// 输出固定脱敏调试文本 `DeviceSerial(<redacted>)`，不泄露序列号。
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("DeviceSerial(<redacted>)")
     }
 }
 
 impl fmt::Display for DeviceSerial {
+    /// 输出固定 `<redacted>` 占位符，不泄露序列号。
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("<redacted>")
     }
@@ -145,6 +148,18 @@ impl NormalizedPoint {
 }
 
 /// 可接受绝对或归一化坐标的位置。
+///
+/// 绝对坐标原样使用；归一化坐标在注入时按当前显示尺寸换算，`1` 对应最后一个像素。
+///
+/// ```
+/// use hm_driver_rs::{DisplaySize, Point, Position};
+/// # fn main() -> hm_driver_rs::Result<()> {
+/// let display = DisplaySize { width: 1080, height: 1920 };
+/// let point = Position::normalized(0.5, 0.25)?.resolve(display)?;
+/// assert_eq!(point, Point::new(540, 480));
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Position {
     /// 绝对坐标。
@@ -174,12 +189,14 @@ impl Position {
 }
 
 impl From<Point> for Position {
+    /// 把绝对 Point 转换为 Position::Absolute，不修改坐标。
     fn from(value: Point) -> Self {
         Self::Absolute(value)
     }
 }
 
 impl From<NormalizedPoint> for Position {
+    /// 把 NormalizedPoint 转换为 Position::Normalized，不执行显示尺寸换算。
     fn from(value: NormalizedPoint) -> Self {
         Self::Normalized(value)
     }
@@ -312,6 +329,7 @@ pub enum DisplayRotation {
 impl TryFrom<u64> for DisplayRotation {
     type Error = DriverError;
 
+    /// 把 0..=3 整数映射为旋转方向；其他值返回 Protocol。
     fn try_from(value: u64) -> Result<Self> {
         match value {
             0 => Ok(Self::Rotation0),
@@ -432,6 +450,21 @@ pub struct NetworkScenario {
 
 impl NetworkScenario {
     /// 创建并校验自定义网络模拟场景。
+    ///
+    /// 带宽和延迟按给定整数传给设备工具；两个丢包率须为 `0.0..=1.0` 内的有限数，
+    /// 名称须非空且不含控制字符。返回校验通过的场景；非法值返回
+    /// [`DriverError::InvalidArgument`]。本方法只构造主机配置，不启动设备模拟。
+    ///
+    /// ```
+    /// use hm_driver_rs::NetworkScenario;
+    /// # fn main() -> hm_driver_rs::Result<()> {
+    /// let scenario = NetworkScenario::new(
+    ///     "弱网", 1_000_000, 2_000_000, 20, 40, 0.01, 0.02,
+    /// )?;
+    /// assert_eq!(scenario.name, "弱网");
+    /// # Ok(())
+    /// # }
+    /// ```
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         name: impl Into<String>,
@@ -455,6 +488,7 @@ impl NetworkScenario {
         Ok(scenario)
     }
 
+    /// 校验名称非空无控制字符、丢包率为 0..=1 有限数；非法返回 InvalidArgument。
     pub(crate) fn validate(&self) -> Result<()> {
         if self.name.trim().is_empty() || self.name.chars().any(char::is_control) {
             return Err(DriverError::InvalidArgument(
@@ -552,6 +586,7 @@ pub enum MouseButton {
 }
 
 impl MouseButton {
+    /// 返回设备 API 使用的鼠标按键数值，不执行设备操作。
     pub(crate) const fn value(self) -> u8 {
         self as u8
     }
@@ -623,6 +658,7 @@ pub enum UiEventType {
 }
 
 impl UiEventType {
+    /// 返回 Agent API 使用的事件名称 toastShow 或 dialogShow。
     pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Self::ToastShow => "toastShow",
@@ -665,6 +701,7 @@ pub enum WindowMode {
 impl TryFrom<i64> for WindowMode {
     type Error = DriverError;
 
+    /// 把 0..=3 整数映射为窗口模式；未知值返回 Protocol。
     fn try_from(value: i64) -> Result<Self> {
         match value {
             0 => Ok(Self::Fullscreen),
@@ -699,6 +736,7 @@ pub enum ResizeDirection {
 }
 
 impl ResizeDirection {
+    /// 返回设备 API 使用的调整方向数值，不执行设备操作。
     pub(crate) const fn value(self) -> u8 {
         self as u8
     }
@@ -707,7 +745,19 @@ impl ResizeDirection {
 /// 用于查找窗口的组合条件。
 ///
 /// 各条件同时生效，重复设置同一字段以最后一次为准。
-/// [`crate::HmDriver::find_window`] 要求至少一个条件。
+/// [`crate::HmDriver::find_window`] 要求至少一个条件。Builder 方法只更新主机过滤器，
+/// 返回 `Self`，不会查询设备。
+///
+/// ```
+/// use hm_driver_rs::WindowFilter;
+/// # fn main() -> hm_driver_rs::Result<()> {
+/// let filter = WindowFilter::new().title("设置").focused(true);
+/// let value = serde_json::to_value(filter)?;
+/// assert_eq!(value["title"], "设置");
+/// assert_eq!(value["focused"], true);
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WindowFilter {
@@ -751,6 +801,7 @@ impl WindowFilter {
         self
     }
 
+    /// 判断四个过滤字段是否均未设置，返回 bool。
     pub(crate) fn is_empty(&self) -> bool {
         self.title.is_none()
             && self.bundle_name.is_none()
@@ -795,6 +846,7 @@ impl SwipeArea {
         })
     }
 
+    /// 把全屏、绝对或归一化区域按 display 换算为有效 Bounds；无效尺寸或区域返回 InvalidCoordinate。
     pub(crate) fn resolve(self, display: DisplaySize) -> Result<Bounds> {
         let width = i32::try_from(display.width)
             .map_err(|_| DriverError::InvalidCoordinate("显示宽度超出范围".into()))?;
@@ -847,6 +899,18 @@ pub struct AbilityInfo {
 }
 
 /// 已校验的 HarmonyOS bundle 标识。
+///
+/// 包装值可安全用于设备命令和日志；非法标识应在构造时拒绝。
+///
+/// ```
+/// use hm_driver_rs::AppIdentifier;
+/// # fn main() -> hm_driver_rs::Result<()> {
+/// let bundle = AppIdentifier::new("com.example.demo")?;
+/// assert_eq!(bundle.as_str(), "com.example.demo");
+/// assert!(AppIdentifier::new("1bad").is_err());
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AppIdentifier(String);
 
@@ -880,6 +944,7 @@ pub fn validate_ability(value: &str) -> Result<()> {
     }
 }
 
+/// 按 HarmonyOS 点分段标识符规则检查 value 并返回 bool，不执行设备命令。
 fn is_valid_identifier(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 255

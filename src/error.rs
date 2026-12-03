@@ -134,6 +134,7 @@ pub enum DriverError {
 }
 
 impl fmt::Display for DriverError {
+    /// 把 DriverError 格式化为中文诊断文本，包含底层错误和清理失败上下文。
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::HdcNotFound => {
@@ -202,6 +203,7 @@ impl fmt::Display for DriverError {
 }
 
 impl Error for DriverError {
+    /// 返回可用的底层错误来源；I/O、JSON 及 ForwardCleanup 提供 source，其他变体返回 None。
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::HdcSpawn(error)
@@ -216,12 +218,14 @@ impl Error for DriverError {
 }
 
 impl From<std::io::Error> for DriverError {
+    /// 把 std::io::Error 转换为 DriverError::Io，保留原始错误。
     fn from(error: std::io::Error) -> Self {
         Self::Io(error)
     }
 }
 
 impl From<serde_json::Error> for DriverError {
+    /// 把 serde_json::Error 转换为 DriverError::Json，保留原始错误。
     fn from(error: serde_json::Error) -> Self {
         Self::Json(error)
     }

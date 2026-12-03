@@ -19,6 +19,16 @@ use tracing::trace;
 /// 属性读取在主机完成，动作使用采集时的 bounds 中心，通过保存的 Driver 注入坐标。
 /// 页面变化或会话恢复后，重新调用 [`HmDriver::xpath`] 获取新快照。
 /// 缺少可解析 bounds 的节点仍能读取属性，动作返回 [`DriverError::XPathNotFound`]。
+///
+/// ```no_run
+/// use hm_driver_rs::HmDriver;
+///
+/// # async fn example(driver: &HmDriver) -> hm_driver_rs::Result<()> {
+/// let element = driver.xpath("//Text[@text='确定']").await?;
+/// assert_eq!(element.text(), Some("确定"));
+/// element.click().await
+/// # }
+/// ```
 #[derive(Clone)]
 pub struct XPathElement {
     pub(crate) driver: HmDriver,
@@ -27,6 +37,7 @@ pub struct XPathElement {
 }
 
 impl std::fmt::Debug for XPathElement {
+    /// 输出 XPathElement 的属性和 bounds 调试信息，不访问设备。
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("XPathElement")
             .field("attributes", &self.attributes)
@@ -36,6 +47,7 @@ impl std::fmt::Debug for XPathElement {
 }
 
 impl XPathElement {
+    /// 把 UiNode 树映射为 XML 并执行 XPath 1.0，返回按文档顺序排列的快照；语法、求值或非节点集合错误返回 InvalidXPath。
     pub(crate) fn query(driver: HmDriver, root: &UiNode, expression: &str) -> Result<Vec<Self>> {
         trace!(target: "hm_driver_rs::xpath", expression = %expression, "XPath 查询");
         let package = Package::new();
@@ -112,18 +124,25 @@ impl XPathElement {
     }
 
     /// 点击该控件的中心位置。
+    ///
+    /// 使用查询快照中的 bounds 中心；缺少有效 bounds 返回 [`DriverError::XPathNotFound`]，
+    /// 坐标注入失败返回对应错误。
     pub async fn click(&self) -> Result<()> {
         trace!(target: "hm_driver_rs::xpath", "XPath 点击");
         self.driver.click(self.required_center()?).await
     }
 
     /// 双击该控件的中心位置。
+    ///
+    /// 使用查询快照中的 bounds 中心；缺少有效 bounds 返回 [`DriverError::XPathNotFound`]。
     pub async fn double_click(&self) -> Result<()> {
         trace!(target: "hm_driver_rs::xpath", "XPath 双击");
         self.driver.double_click(self.required_center()?).await
     }
 
     /// 长按该控件的中心位置。
+    ///
+    /// 使用查询快照中的 bounds 中心；缺少有效 bounds 返回 [`DriverError::XPathNotFound`]。
     pub async fn long_click(&self) -> Result<()> {
         trace!(target: "hm_driver_rs::xpath", "XPath 长按");
         self.driver.long_click(self.required_center()?).await
@@ -132,7 +151,8 @@ impl XPathElement {
     /// 先点击该控件，再输入指定文本。
     ///
     /// 已知 API Level 20 及以上时使用当前焦点输入；已知旧版或版本未知时保留原
-    /// [`crate::HmDriver::input_text`] 坐标路径，以维持兼容。
+    /// [`crate::HmDriver::input_text`] 坐标路径，以维持兼容。缺少有效 bounds 时返回
+    /// [`DriverError::XPathNotFound`]；文本含 NUL 或设备输入失败返回对应错误。
     pub async fn input_text(&self, text: &str) -> Result<()> {
         let use_current_cursor = self
             .driver
@@ -147,6 +167,7 @@ impl XPathElement {
         }
     }
 
+    /// 返回快照 bounds 中心；缺少有效 bounds 返回 XPathNotFound。
     fn required_center(&self) -> Result<crate::Point> {
         self.bounds
             .map(Bounds::center)
@@ -154,6 +175,7 @@ impl XPathElement {
     }
 }
 
+/// 递归把 UiNode 映射为 XML 元素，记录属性、bounds 快照索引并清理 XML 名称和字符。
 fn create_node<'d>(
     document: Document<'d>,
     node: &UiNode,
