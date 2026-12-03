@@ -535,6 +535,7 @@ impl HmDriver {
         require_network_success("启动网络模拟场景", &output)
     }
 
+    /// 在持有网络状态锁时停止当前托管场景并按需删除自定义配置；空闲返回 true，失败保留可重试状态并返回错误。
     async fn stop_managed_network_locked(&self, state: &mut ManagedNetworkState) -> Result<bool> {
         let (scenario_id, custom) = match *state {
             ManagedNetworkState::Idle => return Ok(true),
@@ -579,10 +580,12 @@ impl HmDriver {
         Ok(())
     }
 
+    /// 检查设备是否提供 testhelper；缺失返回 Unsupported，capability 用于错误说明。
     pub(super) async fn ensure_testhelper(&self, capability: &str) -> Result<()> {
         self.ensure_device_command("testhelper", capability).await
     }
 
+    /// 检查 testhelper 后执行带参数的设备命令并返回 stdout；能力不足或命令失败原样返回。
     async fn run_testhelper(&self, arguments: &str, capability: &str) -> Result<String> {
         self.ensure_testhelper(capability).await?;
         self.inner
@@ -592,6 +595,7 @@ impl HmDriver {
             .map(|output| output.stdout)
     }
 
+    /// 检查 API Level 20 和 netcopilot 后执行命令并返回 stdout；能力不足或 HDC 失败返回对应错误。
     async fn run_netcopilot(&self, arguments: &str, capability: &str) -> Result<String> {
         self.require_api_level(20, capability).await?;
         self.ensure_device_command("netcopilot", capability).await?;
@@ -602,6 +606,7 @@ impl HmDriver {
             .map(|output| output.stdout)
     }
 
+    /// 用 command -v 检查设备命令是否存在；缺失返回 Unsupported，检查命令失败返回 HDC 错误。
     async fn ensure_device_command(&self, command: &str, capability: &str) -> Result<()> {
         let output = self
             .inner
@@ -618,6 +623,7 @@ impl HmDriver {
     }
 }
 
+/// 去除文本首尾空白并拒绝空值或控制字符；name 用于错误消息，非法返回 InvalidArgument。
 fn validated_text_argument<'a>(value: &'a str, name: &str) -> Result<&'a str> {
     if value.trim().is_empty() || value.chars().any(char::is_control) {
         return Err(DriverError::InvalidArgument(format!(
@@ -627,6 +633,7 @@ fn validated_text_argument<'a>(value: &'a str, name: &str) -> Result<&'a str> {
     Ok(value.trim())
 }
 
+/// 要求输出含成功词且不含失败词，否则返回 Protocol；不执行设备操作。
 fn require_successfully(operation: &str, output: &str) -> Result<()> {
     let lower = output.to_ascii_lowercase();
     if !has_failure_word(&lower) && has_success_word(&lower) {
@@ -636,6 +643,7 @@ fn require_successfully(operation: &str, output: &str) -> Result<()> {
     }
 }
 
+/// 按网络工具回显规则判断成功，失败或无法识别返回 Protocol。
 fn require_network_success(operation: &str, output: &str) -> Result<()> {
     let lower = output.to_ascii_lowercase();
     if !has_failure_word(&lower) && has_success_word(&lower) {
@@ -645,12 +653,14 @@ fn require_network_success(operation: &str, output: &str) -> Result<()> {
     }
 }
 
+/// 判断输出是否包含独立 success/successfully 单词，返回 bool。
 fn has_success_word(output: &str) -> bool {
     output
         .split(|character: char| !character.is_ascii_alphabetic())
         .any(|word| matches!(word, "success" | "successfully"))
 }
 
+/// 判断输出是否包含 fail、failed、failure、error 等失败单词，返回 bool。
 fn has_failure_word(output: &str) -> bool {
     output
         .split(|character: char| !character.is_ascii_alphabetic())
@@ -662,12 +672,14 @@ fn has_failure_word(output: &str) -> bool {
         })
 }
 
+/// 为无法识别的设备输出构造 Protocol 错误，操作名和去除首尾空白后的输出写入诊断。
 fn unexpected_tool_output(operation: &str, output: &str) -> DriverError {
     let output = output.trim();
     let output = if output.is_empty() { "<empty>" } else { output };
     DriverError::Protocol(format!("{operation}返回无法识别的设备输出：{output}"))
 }
 
+/// 去掉输出末尾换行后剥离指定前缀并 trim 结果；前缀不匹配返回 None。
 fn prefixed_value<'a>(output: &'a str, prefix: &str) -> Option<&'a str> {
     output
         .trim_end_matches(&['\r', '\n'][..])
@@ -675,6 +687,7 @@ fn prefixed_value<'a>(output: &'a str, prefix: &str) -> Option<&'a str> {
         .map(str::trim)
 }
 
+/// 解析 Pasteboard text: 前缀并仅移除一组行尾；保留正文空白，格式不符返回 None。
 fn clipboard_value(output: &str) -> Option<&str> {
     let output = output
         .strip_suffix("\r\n")
@@ -685,6 +698,7 @@ fn clipboard_value(output: &str) -> Option<&str> {
         .map(|value| value.strip_prefix(' ').unwrap_or(value))
 }
 
+/// 校验 YYYY-MM-DD HH:MM:SS 格式及真实日历日期，返回 bool，不依赖设备。
 fn is_valid_system_time(value: &str) -> bool {
     let bytes = value.as_bytes();
     if bytes.len() != 19
@@ -728,6 +742,7 @@ fn is_valid_system_time(value: &str) -> bool {
     (1..=max_day).contains(&day)
 }
 
+/// 根据本地扩展名生成唯一设备临时字体路径，仅保留安全字母数字扩展名。
 fn remote_font_path(local: &Path) -> String {
     let extension = local
         .extension()
@@ -775,6 +790,7 @@ fn reconcile_failed_start(
     };
 }
 
+/// 校验网络场景 ID 大于 0；零值返回 InvalidArgument。
 fn validate_scenario_id(scenario_id: u32) -> Result<()> {
     if scenario_id == 0 {
         Err(DriverError::InvalidArgument(
@@ -785,6 +801,7 @@ fn validate_scenario_id(scenario_id: u32) -> Result<()> {
     }
 }
 
+/// 解析 netcopilot 场景表为 ID/名称列表；空输出返回空列表，非法行返回 Protocol。
 fn parse_network_scenarios(output: &str) -> Result<Vec<NetworkScenarioInfo>> {
     let mut scenarios = Vec::new();
     for line in output.lines() {

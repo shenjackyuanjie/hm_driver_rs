@@ -167,6 +167,7 @@ pub async fn ensure_agent(hdc: &HdcRunner, profile: &AgentProfile, local: &Path)
     }
 }
 
+/// 通过 SHA-256、拉取文件或版本标记、大小和 ELF 架构检查设备 Agent 是否匹配 profile；返回 bool，检查失败时降级且不直接报错。
 async fn remote_agent_matches(hdc: &HdcRunner, profile: &AgentProfile) -> bool {
     if let Ok(output) = hdc.shell("sha256sum /data/local/tmp/agent.so").await {
         return output
@@ -289,6 +290,7 @@ pub async fn cleanup_owned_forwards(
     issues
 }
 
+/// 按固定次数重试清理 guard 中的转发；返回最后一次失败列表，全部成功时为空。
 async fn cleanup_guard_forwards_with_retries(
     guard: &mut ForwardCleanupGuard,
 ) -> Vec<ForwardCleanupIssue> {
@@ -309,6 +311,7 @@ async fn cleanup_guard_forwards_with_retries(
     issues
 }
 
+/// 逐条移除 guard 记录的转发并从列表删除成功项；返回失败端点及错误列表。
 async fn cleanup_guard_forwards(guard: &mut ForwardCleanupGuard) -> Vec<ForwardCleanupIssue> {
     let mut issues = Vec::new();
     let mut index = 0;
@@ -337,16 +340,19 @@ struct ForwardCleanupGuard {
 }
 
 impl ForwardCleanupGuard {
+    /// 创建转发清理守卫，保存 HDC 执行器和待清理转发列表，不执行删除。
     fn new(hdc: HdcRunner, forwards: Vec<OwnedForward>) -> Self {
         Self { hdc, forwards }
     }
 
+    /// 取出并清空守卫内的转发列表，转移所有权供调用方管理。
     fn take(&mut self) -> Vec<OwnedForward> {
         std::mem::take(&mut self.forwards)
     }
 }
 
 impl Drop for ForwardCleanupGuard {
+    /// 把剩余转发交给后台清理任务，避免释放守卫时遗漏设备端映射。
     fn drop(&mut self) {
         let forwards = self.take();
         if forwards.is_empty() {
@@ -373,6 +379,7 @@ pub fn forward_cleanup_error(mut issues: Vec<ForwardCleanupIssue>) -> DriverErro
     }
 }
 
+/// 把原操作错误与转发清理失败合并为 ForwardCleanupAfterOperation，保留首要原因和附加失败数。
 fn forward_cleanup_after_operation(
     operation: DriverError,
     mut issues: Vec<ForwardCleanupIssue>,
@@ -388,6 +395,7 @@ fn forward_cleanup_after_operation(
     }
 }
 
+/// 把 HarmonyTransport 转换为 HDC 端点字符串 tcp:<port> 或 localabstract:<name>。
 fn transport_endpoint(transport: &HarmonyTransport) -> String {
     match transport {
         HarmonyTransport::Tcp { remote_port } => format!("tcp:{remote_port}"),
@@ -395,6 +403,7 @@ fn transport_endpoint(transport: &HarmonyTransport) -> String {
     }
 }
 
+/// 在 10 秒截止时间内重试连接 RPC 并按 API Level 选择方言创建远端 Driver；返回客户端、方言和引用，失败返回连接、协议或 Hypium 错误。
 async fn connect_and_create(
     port: u16,
     config: &DriverConfig,
@@ -436,6 +445,7 @@ async fn connect_and_create(
     }
 }
 
+/// 调用 <方言>.create 并提取远端 Driver 引用；响应不是字符串时返回 Protocol。
 async fn create_remote_driver(rpc: &RpcClient, dialect: ApiDialect) -> Result<String> {
     rpc.call(&format!("{}.create", dialect.driver()), None, json!([]))
         .await?
@@ -444,11 +454,13 @@ async fn create_remote_driver(rpc: &RpcClient, dialect: ApiDialect) -> Result<St
         .ok_or_else(|| DriverError::Protocol("Driver.create 未返回远端引用".into()))
 }
 
+/// 判断 Hypium 错误消息是否表示方法不存在或未定义，用于兼容性回退。
 fn is_method_not_found(message: &str) -> bool {
     let message = message.to_ascii_lowercase();
     message.contains("method") && (message.contains("not found") || message.contains("undefined"))
 }
 
+/// 读取 ps -ef 并判断是否存在 singleness daemon 进程；命令失败返回 HDC 错误。
 async fn daemon_running(hdc: &HdcRunner) -> Result<bool> {
     trace!(target: "hm_driver_rs::session", "检查 daemon 运行状态");
     Ok(singleness_pids(&hdc.shell("ps -ef").await?.stdout)
@@ -478,6 +490,7 @@ pub fn singleness_pids(output: &str) -> impl Iterator<Item = &str> {
     })
 }
 
+/// 计算 bytes 的 SHA-256 并返回 64 位小写十六进制字符串，不执行 I/O。
 fn hex_sha256(bytes: &[u8]) -> String {
     let mut result = String::with_capacity(64);
     for byte in Sha256::digest(bytes) {

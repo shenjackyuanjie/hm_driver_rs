@@ -194,6 +194,7 @@ impl HmDriver {
         Ok(())
     }
 
+    /// 按指定截图方法在设备生成 remote 文件、拉取到 local 并读取字节，最后清理远端文件；Auto 或采集、传输错误返回对应错误。
     async fn capture_screenshot(
         &self,
         remote: &str,

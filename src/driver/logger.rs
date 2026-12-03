@@ -30,6 +30,7 @@ struct CommandSet {
 }
 
 impl Default for CommandSet {
+    /// 返回空命令集，默认 shell=true、单条超时 300 秒。
     fn default() -> Self {
         Self {
             commands: Vec::new(),
@@ -40,6 +41,7 @@ impl Default for CommandSet {
 }
 
 impl CommandSet {
+    /// 顺序执行命令集，shell 决定设备 shell 或 connector 模式；任一条失败立即返回。
     async fn run(&self, hdc: &HdcRunner) -> Result<()> {
         for command in &self.commands {
             let output = if self.shell {
@@ -65,6 +67,7 @@ pub(crate) struct LoggerState {
 }
 
 impl LoggerState {
+    /// 取出并强制终止日志子进程，不执行拉取或 restore；终止错误被忽略。
     pub(crate) fn terminate_sync(&mut self) {
         if let Some(mut process) = self.process.take() {
             let _ = process.kill_now();
@@ -94,12 +97,23 @@ struct LoggerGate {
 /// 释放句柄不会停止抓取或清理设备资源，停止和完整清理由 stop_log 或 HmDriver::close 完成。
 /// 关闭开始后新的 start_log 返回 DriverError::DriverClosed；进行中的 start_log 会让
 /// 关闭流程等待其结束。
+///
+/// ```no_run
+/// use hm_driver_rs::HmDriver;
+///
+/// # async fn example(driver: &HmDriver) -> hm_driver_rs::Result<()> {
+/// let logger = driver.device_logger();
+/// logger.start_log("hm-log.txt").await?;
+/// logger.stop_log().await
+/// # }
+/// ```
 pub struct DeviceLogger {
     hdc: HdcRunner,
     shared: Arc<LoggerShared>,
 }
 
 impl std::fmt::Debug for DeviceLogger {
+    /// 输出 DeviceLogger 调试信息，不访问设备或日志文件。
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DeviceLogger").finish_non_exhaustive()
     }
@@ -189,6 +203,7 @@ impl DeviceLogger {
         Ok(())
     }
 
+    /// 在状态锁内执行 setup、hilog -r、创建长期抓取进程并检查早期退出；失败由调用方清理。
     async fn start_log_locked(&self, state: &mut LoggerState, local_path: PathBuf) -> Result<()> {
         state.restore_pending = true;
         state.setup.run(&self.hdc).await?;
@@ -224,6 +239,7 @@ impl DeviceLogger {
         }
     }
 
+    /// 在启动失败后停止已创建任务或执行 restore；返回清理错误供调用方保留。
     async fn cleanup_failed_start(&self, state: &mut LoggerState) -> Result<()> {
         if state.process.is_some() || state.remote_path.is_some() {
             self.stop_locked(state).await
@@ -249,6 +265,7 @@ impl DeviceLogger {
         self.stop_locked(&mut state).await
     }
 
+    /// 在状态锁内执行终止、killall、拉取、删除和 restore，尽力完成后续步骤并返回首个错误。
     async fn stop_locked(&self, state: &mut LoggerState) -> Result<()> {
         let had_task = state.process.is_some() || state.remote_path.is_some();
         if !had_task && !state.restore_pending {
@@ -378,6 +395,7 @@ impl DeviceLogger {
             .map_err(DriverError::Io)
     }
 
+    /// 先停止抓取并打开日志快照，再按字面量或 Rust regex 逐行计数；negate 控制相等或不等语义，I/O 或正则错误返回。
     async fn check_matches(
         &self,
         keyword: &str,
@@ -428,6 +446,7 @@ impl HmDriver {
         self.logger_handle()
     }
 
+    /// 克隆 HDC 执行器和共享日志状态，构造新的 DeviceLogger 访问句柄。
     fn logger_handle(&self) -> DeviceLogger {
         DeviceLogger {
             hdc: self.inner.hdc.clone(),
@@ -445,6 +464,7 @@ impl HmDriver {
     }
 }
 
+/// 执行待处理的 restore 命令并与已有首个错误合并；restore 失败且无先前错误时返回该错误。
 async fn finish_stop(
     hdc: &HdcRunner,
     state: &mut LoggerState,
@@ -466,6 +486,7 @@ async fn finish_stop(
     }
 }
 
+/// 根据可选过滤器构造 hilog 重定向命令，正确引用路径和 grep 模式；不执行设备操作。
 fn hilog_command(remote_path: &str, filter: Option<&LogFilter>) -> String {
     let Some(filter) = filter.filter(|filter| !filter.pattern.is_empty()) else {
         return format!("hilog > {}", shell_quote(remote_path));

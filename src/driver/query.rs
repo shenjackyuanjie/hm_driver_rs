@@ -110,6 +110,18 @@ impl HmDriver {
     ///
     /// 默认间隔 100 毫秒，总截止时间约束单次异步查找和轮询休眠。`timeout` 为零立即返回
     /// [`DriverError::ElementNotFound`]；其他查询错误直接返回。
+    ///
+    /// ```no_run
+    /// use hm_driver_rs::{HmDriver, Selector};
+    /// use std::time::Duration;
+    ///
+    /// # async fn example(driver: &HmDriver) -> hm_driver_rs::Result<()> {
+    /// let button = driver
+    ///     .wait_for(&Selector::new().text("确定"), Duration::from_secs(5))
+    ///     .await?;
+    /// button.click().await
+    /// # }
+    /// ```
     pub async fn wait_for(&self, selector: &Selector, timeout: Duration) -> Result<Element> {
         debug!(target: "hm_driver_rs::query", ?selector, ?timeout, "wait_for");
         let deadline = Instant::now() + timeout;
@@ -363,6 +375,7 @@ impl HmDriver {
         Ok(true)
     }
 
+    /// 构建远端 Selector 并调用 findComponents，返回引用列表；无匹配为空，响应类型错误返回 Protocol。
     pub(crate) async fn find_remote_references(&self, selector: &Selector) -> Result<Vec<String>> {
         trace!(target: "hm_driver_rs::query", ?selector, "查找远端引用");
         let selector_reference = selector.build_remote(self).await?;
@@ -407,6 +420,7 @@ impl HmDriver {
     }
 }
 
+/// 按 interval 休眠但不超过 deadline；已到截止时间时立即返回，不执行条件。
 async fn sleep_until_next_poll(deadline: Instant, interval: Duration) {
     let now = Instant::now();
     if now < deadline {

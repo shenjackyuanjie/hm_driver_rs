@@ -49,6 +49,8 @@ impl HmDriver {
     }
 
     /// 获取当前显示旋转角度。
+    ///
+    /// 返回 [`DisplayRotation`]；未知旋转值或响应格式错误返回 [`DriverError::Protocol`]。
     pub async fn display_rotation(&self) -> Result<DisplayRotation> {
         let value = self.driver_call("getDisplayRotation", json!([])).await?;
         let result = DisplayRotation::try_from(
@@ -61,6 +63,8 @@ impl HmDriver {
     }
 
     /// 设置当前显示旋转角度（0°/90°/180°/270°）。
+    ///
+    /// 立即修改设备显示方向；成功返回 `()`，设备命令失败返回 [`DriverError::HdcCommand`]。
     pub async fn set_display_rotation(&self, rotation: DisplayRotation) -> Result<()> {
         self.driver_call("setDisplayRotation", json!([rotation as u8]))
             .await
@@ -122,6 +126,8 @@ impl HmDriver {
     }
 
     /// 点亮屏幕（通过 `power-shell wakeup`）。
+    ///
+    /// 修改设备电源状态；成功返回 `()`，设备命令失败返回 [`DriverError::HdcCommand`]。
     pub async fn screen_on(&self) -> Result<()> {
         debug!(target: "hm_driver_rs::device", "点亮屏幕");
         self.inner.hdc.shell("power-shell wakeup").await.map(|_| ())
@@ -177,6 +183,8 @@ impl HmDriver {
     }
 
     /// 无条件发送一次电源键，用于显式切换屏幕电源状态。
+    ///
+    /// 每次调用都会发送按键，可能点亮或熄灭屏幕；设备命令失败返回 [`DriverError::HdcCommand`]。
     pub async fn toggle_screen_power(&self) -> Result<()> {
         self.press_key_code(KeyCode::Power).await
     }
@@ -236,6 +244,7 @@ impl HmDriver {
     }
 }
 
+/// 从 x/y 非负整数响应解析 DisplaySize；缺失、负数或溢出返回 Protocol。
 fn parse_display_size(value: &serde_json::Value) -> Result<DisplaySize> {
     let width = value
         .get("x")
@@ -253,6 +262,7 @@ fn parse_display_size(value: &serde_json::Value) -> Result<DisplaySize> {
     result
 }
 
+/// 从 x/y 非负整数响应解析 DisplayDensity；格式错误返回 Protocol。
 fn parse_display_density(value: &serde_json::Value) -> Result<DisplayDensity> {
     let x = value
         .get("x")
@@ -270,6 +280,7 @@ fn parse_display_density(value: &serde_json::Value) -> Result<DisplayDensity> {
     result
 }
 
+/// 解析 screenLocked 字段为 Some(bool)；字段缺失返回 None，存在但值非法返回 Protocol。
 fn parse_display_locked(output: &str) -> Result<Option<bool>> {
     let field_pattern = Regex::new(r"(?i)\bscreenLocked\b")
         .map_err(|error| DriverError::Protocol(error.to_string()))?;
@@ -330,6 +341,7 @@ pub(super) fn parse_wlan_ip(output: &str) -> Result<Option<IpAddr>> {
     )
 }
 
+/// 用给定正则提取首个非回环且非未指定 IP；无匹配返回 None。
 fn parse_non_loopback_ip(output: &str, pattern: &Regex) -> Option<IpAddr> {
     pattern
         .captures_iter(output)

@@ -7,7 +7,7 @@ use std::time::Duration;
 
 /// DeviceLogger 的同步阻塞封装。
 ///
-/// 生命周期、进程清理和错误语义见 crate::DeviceLogger。
+/// 生命周期、进程清理和错误语义见 [`crate::DeviceLogger`]。
 pub struct BlockingDeviceLogger {
     pub(crate) inner: DeviceLogger,
 }
@@ -27,6 +27,8 @@ impl BlockingDeviceLogger {
     }
 
     /// 设置开始抓取前执行的命令。
+    ///
+    /// 参数、返回值和设备副作用见 [`crate::DeviceLogger::set_log_setup_commands`]。
     pub fn set_log_setup_commands(
         &self,
         commands: &[String],
@@ -37,6 +39,8 @@ impl BlockingDeviceLogger {
     }
 
     /// 设置停止抓取后执行的恢复命令。
+    ///
+    /// 参数、返回值和设备副作用见 [`crate::DeviceLogger::set_log_restore_commands`]。
     pub fn set_log_restore_commands(
         &self,
         commands: &[String],
@@ -50,21 +54,29 @@ impl BlockingDeviceLogger {
     }
 
     /// 开始抓取 hilog 日志。
+    ///
+    /// 会停止旧任务并创建设备临时资源；完整语义见 [`crate::DeviceLogger::start_log`]。
     pub fn start_log(&self, local_path: impl AsRef<Path>) -> Result<()> {
         block_on(self.inner.start_log(local_path))?
     }
 
     /// 停止抓取并执行完整清理。
+    ///
+    /// 会终止进程、拉取并删除远端日志；错误与重试语义见 [`crate::DeviceLogger::stop_log`]。
     pub fn stop_log(&self) -> Result<()> {
         block_on(self.inner.stop_log())?
     }
 
     /// 判断日志抓取子进程是否仍在运行。
+    ///
+    /// 返回当前共享任务状态；错误语义见 [`crate::DeviceLogger::is_running`]。
     pub fn is_running(&self) -> Result<bool> {
         block_on(self.inner.is_running())?
     }
 
     /// 返回最近一次 start_log 使用的主机路径。
+    ///
+    /// 未启动过时返回 `None`；错误语义见 [`crate::DeviceLogger::get_log_file_path`]。
     pub fn get_log_file_path(&self) -> Result<Option<PathBuf>> {
         block_on(self.inner.get_log_file_path())
     }
@@ -78,6 +90,8 @@ impl BlockingDeviceLogger {
     }
 
     /// 检查日志中关键字的匹配次数是否不等于 expected_times。
+    ///
+    /// 检查会停止抓取并读取日志快照；完整语义见 [`crate::DeviceLogger::check_not_exist_keyword`]。
     pub fn check_not_exist_keyword(
         &self,
         keyword: &str,

@@ -44,6 +44,7 @@ impl HmDriver {
         .await
     }
 
+    /// 按 KeyPressMode 构造并执行按键命令；key_code 须为 -1..=3200，非法返回 InvalidCoordinate，HDC 错误原样返回。
     async fn send_key_mode(&self, key_code: i32, mode: KeyPressMode) -> Result<()> {
         if !(-1..=3200).contains(&key_code) {
             return Err(DriverError::InvalidCoordinate(
@@ -334,6 +335,20 @@ impl HmDriver {
     ///
     /// 先按当前显示尺寸采样并创建 PointerMatrix，再注入；坐标解析、点数/时间编码及
     /// 设备 RPC 错误直接返回。轨迹约束见 [`Gesture`]。
+    ///
+    /// ```no_run
+    /// use hm_driver_rs::{Gesture, GesturePath, HmDriver, Position};
+    /// use std::time::Duration;
+    ///
+    /// # async fn example(driver: &HmDriver) -> hm_driver_rs::Result<()> {
+    /// let path = GesturePath::new(
+    ///     Position::normalized(0.2, 0.5)?,
+    ///     Duration::from_millis(100),
+    /// )?
+    /// .move_to(Position::normalized(0.8, 0.5)?, Duration::from_millis(300))?;
+    /// driver.perform_gesture(&Gesture::new(path)).await
+    /// # }
+    /// ```
     pub async fn perform_gesture(&self, gesture: &Gesture) -> Result<()> {
         debug!(target: "hm_driver_rs::input", "执行手势");
         let reference = self.create_pointer_matrix(gesture).await?;
@@ -755,6 +770,7 @@ impl HmDriver {
         .map(|_| ())
     }
 
+    /// 编译手势并通过 PointerMatrix.create/setPoint 写入远端矩阵，返回引用；写入失败会排队清理引用并返回错误。
     async fn create_pointer_matrix(&self, gesture: &Gesture) -> Result<String> {
         let matrix = gesture.compile(self.display_size().await?)?;
         let total_points = matrix.first().map(Vec::len).unwrap_or_default();
@@ -794,6 +810,7 @@ impl HmDriver {
     }
 }
 
+/// 校验组合键并构造鼠标 API 参数数组；超过两个键返回 InvalidArgument。
 fn mouse_button_args(point: Point, button: MouseButton, keys: &[KeyCode]) -> Result<Vec<Value>> {
     validate_mouse_keys(keys)?;
     let mut args = vec![json!(point), json!(button.value())];
@@ -801,6 +818,7 @@ fn mouse_button_args(point: Point, button: MouseButton, keys: &[KeyCode]) -> Res
     Ok(args)
 }
 
+/// 校验鼠标操作最多携带两个键；超限返回 InvalidArgument。
 fn validate_mouse_keys(keys: &[KeyCode]) -> Result<()> {
     if keys.len() <= 2 {
         Ok(())
@@ -811,6 +829,7 @@ fn validate_mouse_keys(keys: &[KeyCode]) -> Result<()> {
     }
 }
 
+/// 校验触控笔压力为 None 或 0..=1 有限数；非法返回 InvalidArgument。
 fn validate_pressure(pressure: Option<f64>) -> Result<()> {
     if pressure.is_none_or(|value| value.is_finite() && (0.0..=1.0).contains(&value)) {
         Ok(())
@@ -821,6 +840,7 @@ fn validate_pressure(pressure: Option<f64>) -> Result<()> {
     }
 }
 
+/// 校验指关节敲击点数为 1..=2 且次数为 1..=2；非法返回 InvalidArgument。
 fn validate_knuckle_knock(point_count: usize, times: u8) -> Result<()> {
     if !(1..=2).contains(&point_count) {
         return Err(DriverError::InvalidArgument(
@@ -835,6 +855,7 @@ fn validate_knuckle_knock(point_count: usize, times: u8) -> Result<()> {
     Ok(())
 }
 
+/// 按中心、半径和速度生成闭合指关节圈选手势；半径、速度或坐标越界返回对应错误。
 fn knuckle_circle_gesture(center: Point, radius: u32, speed: u32) -> Result<Gesture> {
     const SEGMENTS: u32 = 36;
     if radius < 50 {
@@ -875,6 +896,7 @@ fn knuckle_circle_gesture(center: Point, radius: u32, speed: u32) -> Result<Gest
         .injection_speed(speed)
 }
 
+/// 把 SwipeDirection 映射为触控板 API 方向数值，不执行设备操作。
 fn touchpad_direction(direction: SwipeDirection) -> u8 {
     match direction {
         SwipeDirection::Left => 0,
@@ -895,6 +917,7 @@ fn validate_motion_speed(speed: u32) -> Result<()> {
     }
 }
 
+/// 拒绝包含 NUL 的输入文本；合法返回 ()，非法返回 InvalidArgument。
 fn validate_input_text(text: &str) -> Result<()> {
     if text.contains('\0') {
         Err(DriverError::InvalidArgument(
@@ -914,6 +937,7 @@ fn duration_millis(duration: Duration, name: &str) -> Result<u32> {
         .map_err(|_| DriverError::InvalidArgument(format!("{name}超出 u32 毫秒范围")))
 }
 
+/// 生成触控长按 uinput 命令字符串，不执行设备操作。
 fn long_click_command(point: Point, millis: u32) -> String {
     format!(
         "uinput -T -d {} {} -i {} -u {} {}",
@@ -921,6 +945,7 @@ fn long_click_command(point: Point, millis: u32) -> String {
     )
 }
 
+/// 接受隐藏成功、无活动键盘幂等提示或无错误文本；其他输出返回 Unsupported。
 fn validate_hide_keyboard_output(output: &str) -> Result<()> {
     let normalized = output.trim();
     let lower = normalized.to_ascii_lowercase();
@@ -941,6 +966,7 @@ fn validate_hide_keyboard_output(output: &str) -> Result<()> {
     }
 }
 
+/// 判断 HDC 错误是否明确表示无活动输入法键盘，用于幂等处理。
 fn is_no_active_keyboard_error(error: &DriverError) -> bool {
     matches!(
         error,

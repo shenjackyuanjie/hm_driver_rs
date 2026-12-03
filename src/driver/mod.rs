@@ -44,6 +44,7 @@ use tracing::{debug, info, trace, warn};
 
 static OPERATION_ID: AtomicU64 = AtomicU64::new(1);
 
+/// 组合 UNIX 纳秒时间戳与原子计数器生成进程内唯一操作 ID，用于临时资源和 RPC 标识。
 fn next_operation_id() -> String {
     let counter = OPERATION_ID.fetch_add(1, Ordering::Relaxed);
     let timestamp = SystemTime::now()
@@ -54,6 +55,21 @@ fn next_operation_id() -> String {
 }
 
 /// Driver 的运行时配置。
+///
+/// 配置按值传入 [`HmDriverBuilder::driver_config`]；连接后修改原配置不会影响该 Driver。
+/// RPC 超时不包含等待其他请求释放连接的时间，帧大小限制用于拒绝异常大的响应。
+///
+/// ```
+/// use hm_driver_rs::DriverConfig;
+/// use std::time::Duration;
+///
+/// let config = DriverConfig {
+///     rpc_timeout: Duration::from_secs(5),
+///     ..DriverConfig::default()
+/// };
+/// assert_eq!(config.rpc_timeout, Duration::from_secs(5));
+/// assert_eq!(config.max_rpc_frame_size, 8 * 1024 * 1024);
+/// ```
 #[derive(Clone, Debug)]
 pub struct DriverConfig {
     /// 单次 RPC 请求写入与响应读取的超时时间（默认 20 秒），不含等待其他请求释放连接的时间。
@@ -67,6 +83,7 @@ pub struct DriverConfig {
 }
 
 impl Default for DriverConfig {
+    /// 返回默认 RPC 超时 20 秒、帧 8 MiB、不杀 daemon、清理阈值 20。
     fn default() -> Self {
         Self {
             rpc_timeout: Duration::from_secs(20),
@@ -218,6 +235,7 @@ pub struct HmDriver {
 }
 
 impl std::fmt::Debug for HmDriver {
+    /// 输出 HmDriver 的 Agent 版本和传输类型调试信息，不暴露设备序列号。
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("HmDriver")
             .field("agent", &self.inner.profile.version)
@@ -260,6 +278,7 @@ pub(super) struct RemoteFileGuard {
 }
 
 impl RemoteFileGuard {
+    /// 创建远端临时文件清理守卫，记录 HDC 执行器和路径，不立即删除。
     pub(super) fn new(hdc: HdcRunner, path: String) -> Self {
         Self {
             hdc,
@@ -267,10 +286,12 @@ impl RemoteFileGuard {
         }
     }
 
+    /// 取消守卫的自动删除责任，用于文件已转交其他所有者的场景。
     pub(super) fn disarm(&mut self) {
         self.path = None;
     }
 
+    /// 异步删除守卫记录的远端文件并取消后续 Drop 清理；删除错误被忽略。
     pub(super) async fn cleanup(mut self) {
         if let Some(path) = self.path.as_deref() {
             let _ = self.hdc.shell(format!("rm -f {path}")).await;
@@ -280,6 +301,7 @@ impl RemoteFileGuard {
 }
 
 impl Drop for RemoteFileGuard {
+    /// 在未解除武装时安排后台 rm -f 清理远端临时文件。
     fn drop(&mut self) {
         let Some(path) = self.path.take() else {
             return;
@@ -291,6 +313,7 @@ impl Drop for RemoteFileGuard {
     }
 }
 
+/// 在当前 Tokio runtime 或专用线程中运行清理 Future；不等待完成，线程创建失败被忽略。
 pub(super) fn spawn_cleanup<F>(future: F)
 where
     F: Future<Output = ()> + Send + 'static,
@@ -313,6 +336,7 @@ where
 }
 
 impl Drop for HmDriverInner {
+    /// 同步终止日志并安排 RPC 失效、远端引用、转发和可选 daemon 的后台清理；状态锁占用时记录警告。
     fn drop(&mut self) {
         debug!(target: "hm_driver_rs::driver", "HmDriverInner 释放");
         self.terminate_logger_sync();
@@ -404,6 +428,7 @@ impl HmDriver {
             .ok_or(DriverError::SessionInvalid)
     }
 
+    /// 返回会话协商的 API Level；未知返回 None，Driver 已关闭返回 DriverClosed。
     pub(crate) async fn api_level(&self) -> Result<Option<u32>> {
         let state = self.inner.state.lock().await;
         if state.closed {
@@ -412,6 +437,7 @@ impl HmDriver {
         Ok(state.api_level)
     }
 
+    /// 在已知 API Level 低于 required 时返回 Unsupported，capability 写入诊断；版本未知时放行。
     pub(crate) async fn require_api_level(&self, required: u32, capability: &str) -> Result<()> {
         if let Some(level) = self.api_level().await?
             && level < required
@@ -438,6 +464,7 @@ impl HmDriver {
         self.call_api_raw(api, this, args).await
     }
 
+    /// 先按阈值刷新引用清理队列，再调用原始 Hypium API 并返回 JSON 结果。
     pub(crate) async fn call_api_raw(
         &self,
         api: &str,
@@ -449,6 +476,7 @@ impl HmDriver {
         self.call_direct(api, this, args).await
     }
 
+    /// 读取当前 RPC 客户端并直接调用 API，不触发清理；关闭或会话缺失返回对应错误。
     async fn call_direct(&self, api: &str, this: Option<&str>, args: Value) -> Result<Value> {
         let rpc = {
             let state = self.inner.state.lock().await;
@@ -549,6 +577,7 @@ impl HmDriver {
         }
     }
 
+    /// 把非 seed 远端引用加入批量清理队列；锁中毒时 panic，不执行设备请求。
     pub(crate) fn queue_remote_reference(&self, value: String, generation: u64) {
         if !value.ends_with("#seed") {
             self.inner
@@ -559,6 +588,7 @@ impl HmDriver {
         }
     }
 
+    /// 按 force 或队列阈值清理当前代际引用；失效、超时或强制模式吞掉清理错误，其他错误返回。
     async fn flush_cleaner(&self, force: bool) -> Result<()> {
         let generation = self.inner.state.lock().await.generation;
         let references = {
@@ -592,10 +622,12 @@ impl HmDriver {
         }
     }
 
+    /// 调用 Driver 坐标 API 并丢弃 JSON 结果，成功返回 ()，错误原样返回。
     async fn coordinate_call(&self, method: &str, args: Value) -> Result<()> {
         self.driver_call(method, args).await.map(|_| ())
     }
 
+    /// 按当前方言和 Driver 引用调用方法并返回 JSON 结果；会话无效返回 SessionInvalid。
     async fn driver_call(&self, method: &str, args: Value) -> Result<Value> {
         trace!(target: "hm_driver_rs::driver", method, "Driver API 调用");
         let (dialect, reference) = {
@@ -616,6 +648,7 @@ impl HmDriver {
         .await
     }
 
+    /// 用指定 timeout 调用 Driver 方法，先刷新清理队列；关闭、会话无效或 RPC 错误返回。
     async fn driver_call_with_timeout(
         &self,
         method: &str,
@@ -647,6 +680,7 @@ impl HmDriver {
         .await
     }
 
+    /// 读取当前显示尺寸并把绝对或归一化 Position 解析为绝对 Point；显示或坐标错误返回。
     async fn absolute_position(
         &self,
         position: crate::types::Position,
@@ -654,6 +688,7 @@ impl HmDriver {
         position.resolve(self.display_size().await?)
     }
 
+    /// 执行 param get 并返回首行 trim 后的系统参数值；HDC 错误返回，空输出返回空字符串。
     async fn parameter(&self, name: &str) -> Result<String> {
         let output = self.inner.hdc.shell(format!("param get {name}")).await?;
         Ok(output

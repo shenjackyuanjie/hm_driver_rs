@@ -74,6 +74,8 @@ use tracing::{debug, trace};
 ///
 /// - 使用 `OnceLock` 保证只初始化一次，后续所有 `block_on` 调用直接复用。
 /// - 延迟初始化：第一次调用 `block_on` 时才创建，避免进程启动时不必要的开销。
+/// - 该单例由同步门面共享；常规调用方无需直接访问。不要在 Tokio 异步上下文中
+///   对它调用 `block_on`，否则可能阻塞执行器或 panic。
 pub static RUNTIME: OnceLock<Runtime> = OnceLock::new();
 
 /// 在同步上下文中阻塞执行一个 Future，返回其结果。
@@ -124,6 +126,7 @@ fn reject_async_context() -> Result<()> {
     Ok(())
 }
 
+/// 在普通线程按 interval 轮询同步 condition 直到 deadline；条件真返回 true，超时返回 false，异步上下文或条件错误返回。
 fn wait_until<F>(timeout: Duration, interval: Duration, mut condition: F) -> Result<bool>
 where
     F: FnMut() -> Result<bool>,

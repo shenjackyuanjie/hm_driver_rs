@@ -24,6 +24,19 @@ use tracing::{debug, warn};
 /// 路径优先级：显式设置 → `HDC_PATH` → `PATH`；发现或连接时固定为绝对路径。
 /// 服务地址优先使用显式设置，否则读取成对的 `HDC_SERVER_HOST` / `HDC_SERVER_PORT`。
 /// 只设置一个服务环境变量时交由 HDC 自身解释，全部未设置时使用默认服务。
+///
+/// 配置本身只保存设置；路径解析、环境变量读取和 HDC 进程创建发生在设备发现或连接时。
+/// Builder 方法消费并返回 `Self`，不会执行 I/O。
+///
+/// ```
+/// use hm_driver_rs::HdcConfig;
+///
+/// let config = HdcConfig::default()
+///     .with_path("hdc")
+///     .with_server("127.0.0.1", 8710);
+/// assert_eq!(config.path().unwrap().to_string_lossy(), "hdc");
+/// assert_eq!(config.server(), Some(("127.0.0.1", 8710)));
+/// ```
 #[derive(Clone, Debug)]
 pub struct HdcConfig {
     pub(crate) path: Option<PathBuf>,
@@ -37,6 +50,7 @@ pub struct HdcConfig {
 }
 
 impl Default for HdcConfig {
+    /// 返回 HdcConfig 默认值：普通命令 10 秒、传输 60 秒、Agent 10 秒，不设置路径或服务地址。
     fn default() -> Self {
         Self {
             path: None,
@@ -50,6 +64,8 @@ impl Default for HdcConfig {
 
 impl HdcConfig {
     /// 设置 HDC 可执行文件路径。
+    ///
+    /// 返回更新后的配置；此处不检查路径存在性，也不启动进程。
     pub fn with_path(mut self, path: impl Into<PathBuf>) -> Self {
         self.path = Some(path.into());
         self
@@ -57,8 +73,8 @@ impl HdcConfig {
 
     /// 设置 HDC server 地址。
     ///
-    /// 发现或连接时验证地址和端口；主机名须非空，端口须大于零，
-    /// 非法值返回 [`DriverError::InvalidIdentifier`]。
+    /// 返回更新后的配置；此处不执行网络连接。发现或连接时验证地址和端口，
+    /// 主机名须非空，端口须大于零，非法值返回 [`DriverError::InvalidIdentifier`]。
     pub fn with_server(mut self, host: impl Into<String>, port: u16) -> Self {
         self.server = Some((host.into(), port));
         self
@@ -190,9 +206,13 @@ pub(crate) struct MockProcessSpec {
 }
 
 pub(crate) trait LongProcessBackend: Send {
+    /// 非阻塞查询子进程退出码；尚未退出返回 None，底层错误原样返回。
     fn try_wait(&mut self) -> std::io::Result<Option<i32>>;
+    /// 向子进程或进程组发送指定信号；返回 I/O 结果，平台语义由实现决定。
     fn signal(&mut self, signal: ProcessSignal) -> std::io::Result<()>;
+    /// 请求底层立即强制终止子进程；返回 I/O 结果。
     fn force_kill(&mut self) -> std::io::Result<()>;
+    /// 返回等待子进程退出的 Future，输出退出码或 I/O 错误。
     fn wait(
         &mut self,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<i32>> + Send + '_>>;
@@ -206,6 +226,7 @@ pub(crate) struct LongHdcProcess {
 }
 
 impl LongHdcProcess {
+    /// 非阻塞查询组长退出码，并在组长退出且进程组消失时标记已清理；错误返回 I/O。
     pub(crate) fn try_wait(&mut self) -> std::io::Result<Option<i32>> {
         let status = self.inner.try_wait()?;
         // 组长退出不等于进程组消失：组内仍有存活成员时不能标记为已清理。
@@ -215,10 +236,12 @@ impl LongHdcProcess {
         Ok(status)
     }
 
+    /// 以默认 10 秒上限终止进程组，先 TERM 后按需 KILL；返回 I/O 结果。
     pub(crate) async fn terminate(&mut self) -> std::io::Result<()> {
         self.terminate_with_timeout(Duration::from_secs(10)).await
     }
 
+    /// 在 timeout_limit 内逐级终止进程组，超时升级 KILL 并在必要时直接 force_kill；保留清理状态供重试。
     pub(crate) async fn terminate_with_timeout(
         &mut self,
         timeout_limit: Duration,
@@ -283,6 +306,7 @@ impl LongHdcProcess {
         Ok(true)
     }
 
+    /// 在信号或等待失败时尝试 force_kill；成功标记已清理，失败返回原始错误。
     fn fallback_after_error(&mut self, original: std::io::Error) -> std::io::Result<()> {
         match self.inner.force_kill() {
             Ok(()) => {
@@ -293,6 +317,7 @@ impl LongHdcProcess {
         }
     }
 
+    /// 立即发送 KILL，失败时回退 force_kill；已清理时幂等成功。
     pub(crate) fn kill_now(&mut self) -> std::io::Result<()> {
         if self.killed {
             return Ok(());
@@ -329,6 +354,7 @@ impl LongHdcProcess {
 }
 
 impl Drop for LongHdcProcess {
+    /// 在仍未清理时同步执行 kill_now，避免遗留 HDC 子进程。
     fn drop(&mut self) {
         if !self.killed {
             let _ = self.kill_now();
@@ -344,12 +370,14 @@ struct TokioLongProcess {
 }
 
 impl LongProcessBackend for TokioLongProcess {
+    /// 调用 Tokio 子进程 try_wait 并把状态码转为 i32，信号终止时使用 -1。
     fn try_wait(&mut self) -> std::io::Result<Option<i32>> {
         self.child
             .try_wait()
             .map(|status| status.map(|status| status.code().unwrap_or(-1)))
     }
 
+    /// 按平台发送 TERM/KILL 或结束 Windows 进程树；组已消失时视为成功，失败返回 I/O。
     fn signal(&mut self, signal: ProcessSignal) -> std::io::Result<()> {
         #[cfg(windows)]
         {
@@ -401,10 +429,12 @@ impl LongProcessBackend for TokioLongProcess {
         }
     }
 
+    /// 调用 Tokio start_kill 请求强制终止子进程，返回 I/O 结果。
     fn force_kill(&mut self) -> std::io::Result<()> {
         self.child.start_kill()
     }
 
+    /// 返回等待 Tokio 子进程的 Future 并输出退出码，信号终止时使用 -1。
     fn wait(
         &mut self,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<i32>> + Send + '_>>
@@ -415,6 +445,7 @@ impl LongProcessBackend for TokioLongProcess {
         })
     }
 
+    /// Unix 查询进程组是否存活，其他平台返回 false；查询失败返回 I/O。
     fn group_alive(&mut self) -> std::io::Result<bool> {
         #[cfg(unix)]
         {
@@ -561,6 +592,7 @@ impl HdcRunner {
         runner
     }
 
+    /// 解析 HDC 路径和服务地址并构造执行器；不启动进程，配置错误返回 HdcNotFound、InvalidHdcPath、Io 或 InvalidIdentifier。
     pub fn new(config: HdcConfig) -> Result<Self> {
         let executable = parse::resolve_hdc_path(config.path.as_deref())?;
         let server = match config.server.clone() {
@@ -609,10 +641,12 @@ impl HdcRunner {
         self
     }
 
+    /// 返回配置的 Agent 启动与检查超时，不执行 I/O。
     pub fn agent_timeout(&self) -> Duration {
         self.inner.config.agent_timeout
     }
 
+    /// 按参数启动长期 HDC 进程并绑定服务器和设备；返回进程句柄，启动失败返回 HdcSpawn。
     pub(crate) fn spawn_long<I, S>(&self, arguments: I) -> Result<LongHdcProcess>
     where
         I: IntoIterator<Item = S>,
@@ -674,6 +708,7 @@ impl HdcRunner {
         }
     }
 
+    /// 使用 duration 执行一次性 HDC 命令并按默认策略分类输出；返回脱敏 CommandOutput 或错误。
     async fn run<I, S>(&self, arguments: I, duration: Duration) -> Result<CommandOutput>
     where
         I: IntoIterator<Item = S>,
@@ -682,6 +717,7 @@ impl HdcRunner {
         self.run_with_stdout_prefix(arguments, duration, None).await
     }
 
+    /// 执行命令并允许 data_prefix 后的 stdout 作为纯数据，不扫描其中的失败标记；其他错误仍返回。
     async fn run_with_stdout_prefix<I, S>(
         &self,
         arguments: I,
@@ -696,6 +732,7 @@ impl HdcRunner {
             .await
     }
 
+    /// 执行命令后按 detect_markers、data_prefix、退出码和诊断分类结果；失败返回 HdcCommand。
     async fn run_with_policy<I, S>(
         &self,
         arguments: I,
@@ -783,6 +820,7 @@ impl HdcRunner {
         })
     }
 
+    /// 把输出中的当前设备序列号替换为 `<redacted>`，未绑定设备时原样返回。
     fn redact(&self, value: String) -> String {
         redact_serial(self.inner.serial.as_ref(), &value)
     }
@@ -875,12 +913,14 @@ const GROUP_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 const MAX_ERROR_OUTPUT_CHARS: usize = 4_096;
 
+/// 判断 stdout 是否含 HDC 失败标记；data_prefix 匹配后的用户数据不参与判断。
 fn contains_stdout_failure_marker(value: &str, data_prefix: Option<&str>) -> bool {
     // 有明确数据前缀的回显之后是用户内容，不能将其中的 Error: 等文本当作命令失败。
     // HDC 非零退出码与 stderr 错误仍由运行器独立检查。
     !data_prefix.is_some_and(|prefix| value.starts_with(prefix)) && contains_failure_marker(value)
 }
 
+/// 按行识别 Error:、[Fail]、msg:error: 和 failed to install 等明确失败标记。
 fn contains_failure_marker(value: &str) -> bool {
     value.lines().any(|line| {
         let line = line.trim_start().to_ascii_lowercase();
@@ -912,6 +952,7 @@ pub(crate) fn contains_clear_hdc_failure(value: &str) -> bool {
         })
 }
 
+/// 组合 stderr 与 stdout 诊断并限制最多 4096 字符，超出时追加截断标记；无输出返回默认消息。
 fn command_failure_message(stdout: &str, stderr: &str) -> String {
     let mut sections = Vec::new();
     if !stderr.trim().is_empty() {

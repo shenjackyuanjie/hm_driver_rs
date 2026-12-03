@@ -10,6 +10,7 @@ use std::env;
 use std::path::{Path, PathBuf};
 use tracing::trace;
 
+/// 按显式路径、HDC_PATH、PATH 顺序解析 hdc 可执行文件并返回绝对路径；找不到返回 HdcNotFound。
 pub(super) fn resolve_hdc_path(explicit: Option<&Path>) -> Result<PathBuf> {
     if let Some(path) = explicit {
         return canonical_hdc(path);
@@ -34,6 +35,7 @@ pub(super) fn resolve_hdc_path(explicit: Option<&Path>) -> Result<PathBuf> {
     Err(DriverError::HdcNotFound)
 }
 
+/// 校验 path 是文件并规范化绝对路径；非文件返回 InvalidHdcPath，规范化失败返回 Io。
 fn canonical_hdc(path: &Path) -> Result<PathBuf> {
     if !path.is_file() {
         return Err(DriverError::InvalidHdcPath(path.to_owned()));
@@ -41,6 +43,7 @@ fn canonical_hdc(path: &Path) -> Result<PathBuf> {
     path.canonicalize().map_err(DriverError::Io)
 }
 
+/// 读取成对 HDC_SERVER_HOST/PORT 并验证；未设置或只设置一个变量时返回 None，非法端口或地址返回 InvalidIdentifier。
 pub(super) fn server_from_environment() -> Result<Option<(String, u16)>> {
     match (
         env::var("HDC_SERVER_HOST").ok(),
@@ -58,6 +61,7 @@ pub(super) fn server_from_environment() -> Result<Option<(String, u16)>> {
     }
 }
 
+/// 校验主机名非空、端口非零且仅含允许字符；返回原地址，非法值返回 InvalidIdentifier。
 pub(super) fn validate_server((host, port): (String, u16)) -> Result<(String, u16)> {
     if host.is_empty()
         || port == 0
@@ -70,6 +74,7 @@ pub(super) fn validate_server((host, port): (String, u16)) -> Result<(String, u1
     Ok((host, port))
 }
 
+/// 解析 hdc list targets -v 输出为设备摘要，保留未知状态；空行和表头忽略，当前实现不因单行异常报错。
 pub(super) fn parse_devices(output: &str) -> Result<Vec<DeviceDescriptor>> {
     trace!(target: "hm_driver_rs::hdc::parse", "解析设备列表");
     let mut devices = Vec::new();
@@ -114,6 +119,7 @@ pub(super) fn parse_devices(output: &str) -> Result<Vec<DeviceDescriptor>> {
     Ok(devices)
 }
 
+/// 从 fport ls 输出提取成对端点并解析为 ForwardEntry；正则构建或端点格式错误返回 Protocol。
 pub(super) fn parse_forwards(output: &str) -> Result<Vec<ForwardEntry>> {
     trace!(target: "hm_driver_rs::hdc::parse", "解析端口转发列表");
     let endpoint =
@@ -135,6 +141,7 @@ pub(super) fn parse_forwards(output: &str) -> Result<Vec<ForwardEntry>> {
     Ok(result)
 }
 
+/// 把 tcp/localabstract 端点转为 ForwardEndpoint；TCP 端口或抽象名非法返回 Protocol，其他类型保留为 Other。
 pub(super) fn parse_forward_endpoint(value: &str) -> Result<ForwardEndpoint> {
     trace!(target: "hm_driver_rs::hdc::parse", value, "解析转发端点");
     if let Some(port) = value.strip_prefix("tcp:") {

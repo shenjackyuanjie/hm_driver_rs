@@ -13,6 +13,7 @@ use std::time::Duration;
 use tracing::debug;
 
 impl HdcRunner {
+    /// 执行 hdc list targets -v 并解析设备列表；命令或解析错误返回。
     pub async fn discover(&self) -> Result<Vec<DeviceDescriptor>> {
         debug!(target: "hm_driver_rs::hdc::commands", "发现设备");
         let output = self
@@ -21,6 +22,7 @@ impl HdcRunner {
         super::parse::parse_devices(&output.stdout)
     }
 
+    /// 按 Auto 或 Serial 选择唯一或指定在线设备；无设备、多设备或离线返回对应错误。
     pub async fn select(&self, selector: &DeviceSelector) -> Result<DeviceDescriptor> {
         debug!(target: "hm_driver_rs::hdc::commands", ?selector, "选择设备");
         let devices = self.discover().await?;
@@ -41,6 +43,7 @@ impl HdcRunner {
         }
     }
 
+    /// 把 command 作为单参数交给 hdc shell 并使用普通命令超时；返回脱敏输出或 HDC 错误。
     pub async fn shell(&self, command: impl AsRef<OsStr>) -> Result<CommandOutput> {
         self.run(
             [OsString::from("shell"), command.as_ref().to_owned()],
@@ -82,6 +85,7 @@ impl HdcRunner {
         .await
     }
 
+    /// 用 duration 覆盖普通超时执行 hdc shell；返回脱敏输出或 HDC 错误。
     pub async fn shell_timeout(
         &self,
         command: impl AsRef<OsStr>,
@@ -94,6 +98,7 @@ impl HdcRunner {
         .await
     }
 
+    /// 把 command 按空白拆分后作为 HDC connector 参数执行，使用指定超时；不经主机 shell。
     pub(crate) async fn connector_timeout(
         &self,
         command: &str,
@@ -103,6 +108,7 @@ impl HdcRunner {
         self.run(arguments, duration).await
     }
 
+    /// 把 local 主机文件发送到 remote 设备路径，使用传输超时；返回 HDC 输出或错误。
     pub async fn send_file(&self, local: &Path, remote: &str) -> Result<CommandOutput> {
         debug!(target: "hm_driver_rs::hdc::commands", "发送文件");
         self.run(
@@ -117,6 +123,7 @@ impl HdcRunner {
         .await
     }
 
+    /// 把 remote 设备文件拉取到 local 主机路径，使用传输超时；返回 HDC 输出或错误。
     pub async fn receive_file(&self, remote: &str, local: &Path) -> Result<CommandOutput> {
         debug!(target: "hm_driver_rs::hdc::commands", "接收文件");
         self.run(
@@ -131,6 +138,7 @@ impl HdcRunner {
         .await
     }
 
+    /// 按 install、options、package 顺序执行 HDC 安装，使用传输超时；返回输出或错误。
     pub async fn install(&self, package: &Path, options: &[String]) -> Result<CommandOutput> {
         debug!(target: "hm_driver_rs::hdc::commands", options = options.len(), "安装");
         let mut arguments = Vec::with_capacity(options.len() + 2);
@@ -141,6 +149,7 @@ impl HdcRunner {
             .await
     }
 
+    /// 执行 HDC 卸载 bundle，使用传输超时；返回输出或错误。
     pub async fn uninstall(&self, bundle: &str) -> Result<CommandOutput> {
         debug!(target: "hm_driver_rs::hdc::commands", bundle, "uninstall");
         self.run(
@@ -150,6 +159,7 @@ impl HdcRunner {
         .await
     }
 
+    /// 建立 tcp:local_port 到 remote 的转发；失败统一映射为 Forward 错误。
     pub async fn forward(&self, local_port: u16, remote: &str) -> Result<()> {
         self.run(
             [
@@ -164,6 +174,7 @@ impl HdcRunner {
         .map_err(|error| DriverError::Forward(error.to_string()))
     }
 
+    /// 删除指定转发并最多轮询确认 3 次；已不存在视为成功，仍存在返回 Forward。
     pub async fn remove_forward(&self, local_port: u16, remote: &str) -> Result<()> {
         let remote_endpoint = super::parse::parse_forward_endpoint(remote)?;
         if !self.forward_exists(local_port, &remote_endpoint).await? {
@@ -190,6 +201,7 @@ impl HdcRunner {
         )))
     }
 
+    /// 执行 fport ls 并解析全部转发规则；命令或解析错误返回。
     pub async fn list_forwards(&self) -> Result<Vec<ForwardEntry>> {
         let output = self
             .run(["fport", "ls"], self.inner.config.command_timeout)
@@ -197,6 +209,7 @@ impl HdcRunner {
         super::parse::parse_forwards(&output.stdout)
     }
 
+    /// 查询转发列表判断指定本地端口和远端端点是否存在；查询失败返回错误。
     async fn forward_exists(&self, local_port: u16, remote: &ForwardEndpoint) -> Result<bool> {
         Ok(self.list_forwards().await?.iter().any(|entry| {
             entry.local == ForwardEndpoint::Tcp(local_port) && entry.remote == *remote

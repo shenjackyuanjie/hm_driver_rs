@@ -16,16 +16,19 @@ struct ListeningGuard<'a> {
 }
 
 impl<'a> ListeningGuard<'a> {
+    /// 创建监听状态守卫，引用共享 AtomicBool 并初始化为 armed。
     fn new(state: &'a AtomicBool) -> Self {
         Self { state, armed: true }
     }
 
+    /// 表示监听已成功移交，阻止 Drop 重置共享监听状态。
     fn disarm(&mut self) {
         self.armed = false;
     }
 }
 
 impl Drop for ListeningGuard<'_> {
+    /// 守卫仍 armed 时清除共享监听标志，确保失败或取消释放一次性监听。
     fn drop(&mut self) {
         if self.armed {
             self.state.store(false, Ordering::Release);
@@ -126,6 +129,7 @@ impl HmDriver {
     }
 }
 
+/// 把 Agent 返回的空值、布尔 false 或 JSON 解析为 UiEvent；无事件返回 None，格式错误返回 Protocol。
 fn parse_event(value: Value) -> Result<Option<UiEvent>> {
     let value = match value {
         Value::Null | Value::Bool(false) => return Ok(None),

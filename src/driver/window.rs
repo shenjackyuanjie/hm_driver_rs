@@ -52,6 +52,7 @@ impl HmDriver {
         Ok(Some((width, height)))
     }
 
+    /// 调用 Driver.findWindow 并将空值、false、空字符串归一为 None；返回首个窗口引用，响应类型错误返回 Protocol。
     pub(crate) async fn find_window_reference(
         &self,
         filter: &WindowFilter,

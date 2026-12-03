@@ -40,6 +40,8 @@ impl HmDriver {
     }
 
     /// 卸载指定包名的应用。
+    ///
+    /// 删除设备上的应用及其数据；成功返回 `()`，HDC 卸载失败返回 [`DriverError::HdcCommand`]。
     pub async fn uninstall_app(&self, bundle: &AppIdentifier) -> Result<()> {
         debug!(target: "hm_driver_rs::app", bundle = %bundle.as_str(), "卸载应用");
         self.inner.hdc.uninstall(bundle.as_str()).await.map(|_| ())
@@ -105,6 +107,8 @@ impl HmDriver {
     }
 
     /// 强制停止指定应用的进程。
+    ///
+    /// 不卸载应用或删除数据；成功返回 `()`，设备命令失败返回 [`DriverError::HdcCommand`]。
     pub async fn stop_app(&self, bundle: &AppIdentifier) -> Result<()> {
         debug!(target: "hm_driver_rs::app", bundle = %bundle.as_str(), "停止应用");
         self.inner
@@ -115,6 +119,8 @@ impl HmDriver {
     }
 
     /// 清除指定应用的用户缓存和数据。
+    ///
+    /// 保留已安装的应用包；成功返回 `()`，设备命令失败返回 [`DriverError::HdcCommand`]。
     pub async fn clear_app(&self, bundle: &AppIdentifier) -> Result<()> {
         debug!(target: "hm_driver_rs::app", bundle = %bundle.as_str(), "清除应用数据");
         self.inner
@@ -206,6 +212,8 @@ impl HmDriver {
     }
 
     /// 判断指定应用是否处于任一前台任务中。
+    ///
+    /// 返回是否存在匹配的前台任务；查询失败返回错误，而不是 `false`。
     pub async fn is_app_foreground(&self, bundle: &AppIdentifier) -> Result<bool> {
         Ok(self
             .foreground_apps()
@@ -222,6 +230,7 @@ impl HmDriver {
     }
 }
 
+/// 从 mission dump 中提取 FOREGROUND 任务的包名和 Ability，保留同屏多任务；非法包名返回 InvalidIdentifier。
 fn parse_foreground_apps(output: &str) -> Result<Vec<(AppIdentifier, String)>> {
     let bundle_re = Regex::new(r"bundle name \[([A-Za-z0-9_.]+)\]")
         .map_err(|error| DriverError::Protocol(error.to_string()))?;
@@ -246,10 +255,12 @@ fn parse_foreground_apps(output: &str) -> Result<Vec<(AppIdentifier, String)>> {
     Ok(apps)
 }
 
+/// 为已校验 bundle 生成 bm dump -n 命令，不执行设备操作。
 fn app_info_command(bundle: &AppIdentifier) -> String {
     format!("bm dump -n {}", bundle.as_str())
 }
 
+/// 截取输出中的 JSON 对象并解析；缺失或不完整返回 Protocol，JSON 错误返回 Json。
 fn parse_app_info_output(output: &str) -> Result<Value> {
     let Some(start) = output.find('{') else {
         return Err(DriverError::Protocol("应用信息不包含 JSON 对象".into()));
@@ -260,6 +271,7 @@ fn parse_app_info_output(output: &str) -> Result<Value> {
     serde_json::from_str(&output[start..=end]).map_err(DriverError::Json)
 }
 
+/// 判断输出是否明确表示应用或 bundle 不存在，返回 bool，不把权限错误判为缺失。
 fn is_explicit_missing_app_error(output: &str) -> bool {
     output.lines().any(|line| {
         let line = line.trim();
@@ -323,6 +335,7 @@ pub(super) fn select_main_ability(mut abilities: Vec<AbilityInfo>) -> Option<Abi
     abilities.into_iter().next()
 }
 
+/// 递归遍历 bm dump JSON 并收集 Ability 信息，继承 mainEntry 模块上下文。
 fn collect_ability_infos(
     value: &Value,
     inherited_main_module: Option<&str>,
@@ -350,6 +363,7 @@ fn collect_ability_infos(
     }
 }
 
+/// 遍历 hapModuleInfos 并把 Ability 元数据追加到 result，跳过缺少名称或列表的模块。
 fn collect_modules(modules: &[Value], main_module: Option<&str>, result: &mut Vec<AbilityInfo>) {
     for module in modules {
         let module_main_ability = module
@@ -384,6 +398,7 @@ fn collect_modules(modules: &[Value], main_module: Option<&str>, result: &mut Ve
     }
 }
 
+/// 判断 Ability skills 是否包含 action.system.home，返回 bool。
 fn is_launcher_ability(value: &Value) -> bool {
     value
         .get("skills")
@@ -396,6 +411,7 @@ fn is_launcher_ability(value: &Value) -> bool {
         .any(|action| action == "action.system.home")
 }
 
+/// 深度优先在 JSON 对象或数组中查找首个字符串键值，未找到返回 None。
 fn find_string_key(value: &Value, key: &str) -> Option<String> {
     match value {
         Value::Object(object) => {
