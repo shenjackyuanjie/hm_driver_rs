@@ -1,5 +1,7 @@
 # hm_driver_rs
 
+[中文](README.md) | [English](README.en.md)
+
 基于 HDC、官方 HarmonyOS UITest Agent 和 Hypium JSON RPC 的原生 Rust UI
 自动化库，提供异步 API 和默认启用的阻塞门面。
 
@@ -19,7 +21,7 @@
   设备端 `uinput`。
 - `DeviceLogger` 在 `start_log()` 后应调用 `stop_log()` 完成拉取和清理；`close()` 也会
   停止日志任务，仅释放最后一个句柄不能替代完整清理。
-- 托管网络接口与会显式场景 API 不建议混用；存在性查询依赖设备端 `bm` / `ls` 输出。
+- 托管网络接口与显式场景 API 不建议混用；存在性查询依赖设备端 `bm` / `ls` 输出。
 - ARM64 Agent `v1.2.5` 为 `official_reference_only`，本轮新增能力尚未真机验证。
 
 具体示例见 [功能与用法](docs/capabilities.md) 和 [接入与会话指南](docs/usage.md)。
@@ -77,6 +79,7 @@ async fn main() -> Result<()> {
 | [更新日志](CHANGELOG.md) | 未发布变更、历史版本和升级要求 |
 | [接入与会话指南](docs/usage.md) | 依赖与 features、阻塞 API、设备/HDC 配置、等待、恢复与清理、原始调用及隐私 |
 | [功能与用法](docs/capabilities.md) | 输入手势、系统辅助、应用/文件、Selector、UI 树、XPath、事件和窗口 |
+| [可运行示例](docs/usage.md#可运行示例) | 连接、Selector/UI 树、阻塞门面、输入手势和离线示例 |
 | [Agent 兼容性与来源](docs/agents.md) | 架构/版本选择、transport、内嵌缓存与外部目录 |
 | [测试指南](docs/testing.md) | 单元测试、feature 检查与真机冒烟测试 |
 | [Hypium 对齐记录](docs/hypium-alignment.md) | 已有功能、逐项待补功能和验证记录（同样收录在 crate 文档中） |
