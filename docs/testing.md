@@ -20,6 +20,13 @@ cargo check --no-default-features
 连接设备的示例使用 `no_run` 做编译验证，Selector、UI 快照、Gesture 和 Agent 解析
 示例直接执行。
 
+`examples/` 中的独立二进制单独编译，不会在文档测试中连接设备。离线 UI 树示例可直接运行：
+
+```text
+cargo check --examples
+cargo run --example offline_ui_tree
+```
+
 PowerShell：
 
 ```powershell
@@ -30,6 +37,7 @@ cargo doc --all-features --no-deps --document-private-items
 Remove-Item Env:\RUSTDOCFLAGS
 cargo test --doc --all-features
 cargo test --doc --no-default-features
+cargo check --examples
 cargo clippy --all-targets --all-features -- -D warnings
 cargo fmt --all -- --check
 cargo package --list
@@ -38,8 +46,8 @@ cargo package --list
 最低 Rust 版本为 `1.88`，使用 `cargo +1.88.0 test --all-features` 验证；仅异步和外部
 Agent 接入可用 `cargo +1.88.0 test --no-default-features` 验证。
 
-每个 Rust 文件以 `//!` 记录模块职责、关键行为和关联 API，公开项以 `///` 说明；
-`--document-private-items` 用于查阅内部拆分模块及其链接。
+每个 Rust 文件以 `//!` 记录模块职责、关键行为和关联 API，所有非测试函数以 `///` 说明；
+测试函数以名称表达意图。`--document-private-items` 用于查阅内部拆分模块及其链接。
 
 ## 模拟与真机测试
 

@@ -75,6 +75,61 @@ hm_driver_rs = { path = "../hm_driver_rs", default-features = false }
 hm_driver_rs = { path = "../hm_driver_rs", default-features = false, features = ["embedded-agents"] }
 ```
 
+## 可运行示例
+
+仓库的 [`examples/`](../examples/) 提供独立二进制示例。它们与文档测试分离，只有显式执行
+`cargo run --example ...` 才会连接设备；`cargo test --doc` 不会默认连接真机。
+
+| 示例 | 覆盖路径 | 设备要求 |
+| --- | --- | --- |
+| [connect_and_click.rs](../examples/connect_and_click.rs) | 异步 Builder、环境变量选设备、`wait_for()`、控件属性与点击、`close()` | 需要真机 |
+| [selector_ui_tree.rs](../examples/selector_ui_tree.rs) | 远端 Selector、UI 树等待、本地 Selector/路径查询、JSON 保存/加载、XPath | 需要真机 |
+| [blocking.rs](../examples/blocking.rs) | 阻塞门面连接、等待、点击、`wait_until_with_interval()` 和清理 | 需要真机 |
+| [input_and_gesture.rs](../examples/input_and_gesture.rs) | 设备信息、屏幕、坐标点击、方向滑动、自定义手势、按键和截图 | 需要真机，会改变界面 |
+| [offline_ui_tree.rs](../examples/offline_ui_tree.rs) | UI 树解析、Selector、类型/相对路径、可点击目标和 JSON 保存/加载 | 无设备，可直接运行 |
+
+先编译全部示例，再运行离线示例：
+
+```text
+cargo check --examples
+cargo run --example offline_ui_tree
+```
+
+设备示例统一使用以下环境变量：
+
+| 环境变量 | 作用 | 默认值 |
+| --- | --- | --- |
+| `HM_DRIVER_DEVICE` | 设备序列号；设置后使用 `DeviceSelector::Serial` | 未设置时为 `DeviceSelector::Auto`，要求恰好一台在线设备 |
+| `HM_DRIVER_TARGET_TEXT` | Selector 示例的目标文本 | `确定` |
+| `HM_DRIVER_TIMEOUT_SECS` | 等待超时秒数 | `10` |
+| `HM_DRIVER_UI_TREE_PATH` | UI 树快照保存路径 | `ui-tree.json` |
+| `HM_DRIVER_SCREENSHOT_PATH` | 截图保存路径 | `screenshot.bin` |
+
+PowerShell：
+
+```powershell
+$env:HM_DRIVER_DEVICE = "<设备序列号>"
+cargo run --example connect_and_click
+cargo run --example selector_ui_tree
+cargo run --example blocking
+cargo run --example input_and_gesture
+```
+
+类 Unix shell：
+
+```sh
+HM_DRIVER_DEVICE='<设备序列号>' cargo run --example connect_and_click
+HM_DRIVER_DEVICE='<设备序列号>' cargo run --example selector_ui_tree
+HM_DRIVER_DEVICE='<设备序列号>' cargo run --example blocking
+HM_DRIVER_DEVICE='<设备序列号>' cargo run --example input_and_gesture
+```
+
+其余能力可从[功能与用法](capabilities.md)进入：[应用管理](capabilities.md#应用管理)、
+[文件、截图和 HDC forward](capabilities.md#文件截图和-hdc-forward)、
+[系统辅助能力](capabilities.md#系统辅助能力hypium-2601105-基线)、
+[XPath](capabilities.md#xpath)、[DeviceLogger](capabilities.md#devicelogger)和
+[Toast、UI 事件与窗口](capabilities.md#toastui-事件和窗口)。
+
 ## 阻塞 API
 
 启用默认的 `blocking` feature 后，可以使用 `hm_driver_rs::blocking::HmDriver`。它
