@@ -7,7 +7,6 @@ publish = true
 description = "基于 HDC 和 UITest 的原生 Rust HarmonyOS UI 自动化驱动"
 authors = ["shenjackyuanjie"]
 repository = "https://github.com/shenjackyuanjie/hm_driver_rs"
-homepage = "https://github.com/shenjackyuanjie/hm_driver_rs"
 documentation = "https://docs.rs/hm_driver_rs"
 readme = "README.md"
 keywords = ["harmonyos", "ui-testing", "automation", "hdc", "uitest"]
