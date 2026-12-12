@@ -77,8 +77,8 @@ impl HmDriver {
     /// 明确缺失原因时返回 `false`：独立中文原因行（`不存在`、`没有那个文件或目录`）
     /// 或以 `: No such file or directory` 等后缀结尾的诊断行。
     ///
-    /// 判定只读取 stderr，stdout 的回显、警告和内容不参与缺失判断；诊断行按原因后缀
-    /// 匹配，回显路径中的同名单词不会遮盖真实原因，`Permission denied` 也永不判为缺失。
+    /// 部分 HDC 将设备 stderr 合入 stdout 并返回零退出码。此时只接受完整匹配当前路径的
+    /// `ls: <路径>: <原因>` 诊断，不扫描普通输出中的缺失词；其他 ls 失败不会判为存在。
     /// 退出码为 0 但 stderr 是明确的 HDC 错误（设备离线、连接失败、权限拒绝等）时同样
     /// 返回 [`DriverError::HdcCommand`]，不会当作路径存在；非零退出码且 stderr 没有
     /// 缺失原因时也返回 [`DriverError::HdcCommand`]；超时、进程启动失败等其他错误原样返回。
@@ -91,6 +91,24 @@ impl HmDriver {
         let output = self.inner.hdc.shell_probe(&command).await?;
         if is_explicit_missing_file_error(&output.stderr) {
             return Ok(false);
+        }
+        if output.stderr.trim().is_empty() {
+            let stdout = output.stdout.trim();
+            // HDC 可能合并输出流。只识别当前操作数的完整诊断，不扫描文件名中的缺失词。
+            if let Some(suffix) = stdout
+                .strip_prefix("ls: ")
+                .and_then(|s| s.strip_prefix(path))
+                && suffix.starts_with(": ")
+            {
+                return if MISSING_PATH_SUFFIXES.contains(&suffix) {
+                    Ok(false)
+                } else {
+                    Err(output.command_error())
+                };
+            }
+            if stdout != path && contains_clear_hdc_failure(stdout) {
+                return Err(output.command_error());
+            }
         }
         if output.succeeded() && !contains_clear_hdc_failure(&output.stderr) {
             return Ok(true);

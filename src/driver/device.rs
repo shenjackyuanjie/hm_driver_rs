@@ -287,12 +287,25 @@ fn parse_display_locked(output: &str) -> Result<Option<bool>> {
     let Some(field) = field_pattern.find(output) else {
         return Ok(None);
     };
-    let value_pattern = Regex::new(r"(?i)^[ \t]*[:=][ \t]*(true|false)\b")
-        .map_err(|error| DriverError::Protocol(error.to_string()))?;
-    let capture = value_pattern
-        .captures(&output[field.end()..])
-        .ok_or_else(|| DriverError::Protocol("screenLocked 字段值无效".into()))?;
-    Ok(Some(capture[1].eq_ignore_ascii_case("true")))
+    let line = output[field.end()..]
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .trim();
+    let value = if let Some(value) = line.strip_prefix([':', '=']) {
+        value.split_whitespace().next()
+    } else {
+        // API 26 的表格行是「* screenLocked <布尔值> <用户 ID>」。
+        let mut columns = line.split_whitespace();
+        let value = columns.next();
+        let user = columns.next().and_then(|id| id.parse::<u32>().ok());
+        value.filter(|_| user.is_some() && columns.next().is_none())
+    };
+    match value {
+        Some(v) if v.eq_ignore_ascii_case("true") => Ok(Some(true)),
+        Some(v) if v.eq_ignore_ascii_case("false") => Ok(Some(false)),
+        _ => Err(DriverError::Protocol("screenLocked 字段值无效".into())),
+    }
 }
 
 /// 仅在屏幕为 Awake 时才需要发送电源键关屏。
@@ -489,6 +502,8 @@ mod tests {
         for (output, expected) in [
             ("screenLocked: true", Some(true)),
             ("screenLocked = FALSE", Some(false)),
+            (" * screenLocked  \t\tfalse\t\t100\r\n", Some(false)),
+            (" * screenLocked true 101", Some(true)),
             ("Screenlock service without field", None),
         ] {
             assert_eq!(parse_display_locked(output).unwrap(), expected);
@@ -497,6 +512,8 @@ mod tests {
             "screenLocked: perhaps",
             "screenLocked:",
             "screenLocked true",
+            "* screenLocked false unknown",
+            "* screenLocked perhaps 100",
         ] {
             assert!(matches!(
                 parse_display_locked(output),

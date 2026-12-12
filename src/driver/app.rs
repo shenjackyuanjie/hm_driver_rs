@@ -146,7 +146,8 @@ impl HmDriver {
     ///
     /// 查询路径保留退出码、stdout 与 stderr：退出码为 0 且 stdout 可解析为 JSON 对象时
     /// 返回 `true`；输出明确表示应用缺失（`not exist`、`not installed` 等）时返回
-    /// `false`。其他明确的 HDC 错误（`Error: device offline`、`failed to ...`、
+    /// `false`。若设备只报告参数或信息查询错误，则用 `bm dump -a` 的完整包名列表复核。
+    /// 其他明确的 HDC 错误（`Error: device offline`、`failed to ...`、
     /// `Permission denied` / `Access denied` 等，包括退出码为 0 但回显错误文本的
     /// 情况）返回 [`DriverError::HdcCommand`] 并保留诊断文本；只有无法识别的成功输出
     /// 返回 [`DriverError::Protocol`]。
@@ -163,6 +164,20 @@ impl HmDriver {
         let text = format!("{}\n{}", output.stdout, output.stderr);
         if is_explicit_missing_app_error(&text) {
             return Ok(false);
+        }
+        // API 26 对未安装包也会返回这条模糊的参数错误，不能直接当成未安装。
+        if text.trim().eq_ignore_ascii_case(
+            "error: failed to get information and the parameters may be wrong.",
+        ) {
+            let listing = self.inner.hdc.shell_probe("bm dump -a").await?;
+            if listing.succeeded()
+                && listing.stderr.trim().is_empty()
+                && let Some(found) = bundle_in_listing(&listing.stdout, bundle)
+            {
+                return Ok(found);
+            }
+            // 保留原始查询错误，不把设备的包列表写到错误日志中。
+            return Err(output.command_error());
         }
         if output.succeeded() && !crate::hdc::contains_clear_hdc_failure(&text) {
             return Err(DriverError::Protocol(
@@ -269,6 +284,31 @@ fn parse_app_info_output(output: &str) -> Result<Value> {
         return Err(DriverError::Protocol("应用信息 JSON 不完整".into()));
     };
     serde_json::from_str(&output[start..=end]).map_err(DriverError::Json)
+}
+
+/// 只接受单个用户的非空包列表；存在数字开头的分段，不能按 Ability 名称校验。
+fn bundle_in_listing(output: &str, bundle: &AppIdentifier) -> Option<bool> {
+    let mut lines = output
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty());
+    lines
+        .next()?
+        .strip_prefix("ID: ")?
+        .strip_suffix(':')?
+        .parse::<u32>()
+        .ok()?;
+    let mut found = None;
+    for name in lines {
+        if !name
+            .bytes()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b'.' | b'_' | b'-'))
+        {
+            return None;
+        }
+        found = Some(found.unwrap_or(false) || name == bundle.as_str());
+    }
+    found
 }
 
 /// 判断输出是否明确表示应用或 bundle 不存在，返回 bool，不把权限错误判为缺失。

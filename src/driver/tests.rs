@@ -643,7 +643,62 @@ async fn has_app_reports_explicit_hdc_errors_from_query_path() {
 }
 
 #[tokio::test]
-async fn has_file_judges_missing_diagnosis_from_stderr_only() {
+async fn ambiguous_bundle_error_requires_a_valid_listing() {
+    let bundle = AppIdentifier::new("com.example.app").unwrap();
+    let mut steps = Vec::new();
+    for listing in [
+        "ID: 100:\r\n\tcom.example.app2\r\n\tcom.example.123\r\n",
+        "ID: 100:\n\tcom.example.app\n",
+        "ID: 100:\n",
+        "ID: 100:\n\tcom.example.app\nError: device offline",
+        "Permission denied",
+    ] {
+        steps.push(shell_step(
+            "bm dump -n com.example.app",
+            "error: failed to get information and the parameters may be wrong.\n",
+        ));
+        steps.push(shell_step("bm dump -a", listing));
+    }
+    let (driver, pending) = mock_hdc_driver(steps).await;
+    assert!(!driver.has_app(&bundle).await.unwrap());
+    assert!(driver.has_app(&bundle).await.unwrap());
+    for _ in 0..3 {
+        assert!(matches!(
+            driver.has_app(&bundle).await,
+            Err(DriverError::HdcCommand { .. })
+        ));
+    }
+    assert!(pending.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn has_file_handles_merged_hdc_output_without_matching_unrelated_text() {
+    let command = "ls -d -- '/tmp/a b'";
+    let (driver, pending) = mock_hdc_driver(vec![
+        shell_step(command, "ls: /tmp/a b: No such file or directory\r\n"),
+        shell_step(command, "ls: /tmp/a bc: No such file or directory\n"),
+        shell_step(command, "ls: /tmp/a b: Permission denied\n"),
+        shell_step(command, "Error: device offline\n"),
+        shell_step(
+            "ls -d -- '/tmp/Permission denied'",
+            "/tmp/Permission denied\n",
+        ),
+    ])
+    .await;
+    assert!(!driver.has_file("/tmp/a b").await.unwrap());
+    assert!(driver.has_file("/tmp/a b").await.unwrap());
+    for _ in 0..2 {
+        assert!(matches!(
+            driver.has_file("/tmp/a b").await,
+            Err(DriverError::HdcCommand { .. })
+        ));
+    }
+    assert!(driver.has_file("/tmp/Permission denied").await.unwrap());
+    assert!(pending.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn has_file_classifies_stderr_diagnostics() {
     let (driver, pending) = mock_hdc_driver(vec![
         // 零退出码的正常输出。
         shell_step(
