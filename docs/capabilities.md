@@ -106,7 +106,7 @@ async fn gestures(driver: &hm_driver_rs::HmDriver) -> Result<()> {
 Level，未知 API Level 时按工具能力探测。其余系统/工具版本要求是官方参考条件，
 驱动先探测设备端工具，再执行对应子命令。命令执行失败返回 HDC 错误，无法识别的
 回显返回 `DriverError::Protocol`。系统辅助能力的单元测试使用模拟 HDC 验证调用链；
-真机验证列在[待补验证](hypium-alignment.md#验证记录)中。
+实机覆盖范围见[验证记录](hypium-alignment.md#验证记录)。
 
 - 时间使用有效的 `YYYY-MM-DD HH:MM:SS` 字符串，时区使用如 `Asia/Shanghai` 的
   IANA 标识；时区有效性最终由设备判断。
@@ -163,7 +163,8 @@ async fn system_helpers(driver: &HmDriver) -> Result<()> {
 - `stop_app()`、`clear_app()`；
 - `app_info()`：返回 `bm dump` 的原始 JSON；
 - `has_app()` 复用 `bm dump -n` 的查询路径并保留退出码、stdout 与 stderr：退出码
-  为 0 且输出可解析为 JSON 时返回 `true`，明确不存在/未安装时返回 `false`；
+  为 0 且输出可解析为 JSON 时返回 `true`，明确不存在/未安装时返回 `false`。API 26
+  对未安装包返回特定的模糊参数错误时，用 `bm dump -a` 的非空列表按完整包名复核；
   `Error: device offline`、`failed to ...` 等明确 HDC 错误（包括退出码为 0 但回显
   错误文本）返回 `DriverError::HdcCommand`，只有无法识别的成功输出返回 `Protocol`；
 - `app_abilities()`、`main_ability_info()`、`main_ability()`：解析所有模块的 Ability，
@@ -196,10 +197,9 @@ async fn app_parameters(driver: &HmDriver) -> Result<()> {
 
 - `push_file()` / `pull_file()`：设备与主机之间传输文件；
 - `has_file()` 对去除首尾空白后的路径执行 `ls -d -- <path>`，前导连字符不会被
-  当作选项；空路径返回 `false`。缺失判定只读取 stderr：独立中文原因行（`不存在`、
-  `没有那个文件或目录`）或以 `: No such file or directory` 等后缀结尾的诊断行返回
-  `false`；stdout 内容、权限拒绝和警告不会触发缺失判定，非零退出码且 stderr 没有
-  缺失原因时返回 `DriverError::HdcCommand`；
+  当作选项；空路径返回 `false`。优先检查 stderr 的缺失诊断；stderr 为空时兼容 HDC
+  合并输出，只按 `ls: <本次路径>: <缺失原因>` 完整匹配 stdout。权限拒绝和设备离线
+  返回 `DriverError::HdcCommand`，不会误判为路径缺失；
 - `raw_shell()`：执行设备端 shell 并返回 `stdout`、`stderr` 和退出状态；
 - `screenshot()` / `screenshot_to()`：自动截图，优先使用 `snapshot_display`，失败时
   回退到 UITest `screenCap`；

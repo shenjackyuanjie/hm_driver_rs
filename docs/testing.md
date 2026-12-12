@@ -63,8 +63,9 @@ Agent 接入可用 `cargo +1.88.0 test --no-default-features` 验证。
 
 仓库还提供一个默认忽略的真机冒烟测试。它固定验证 ARM64、UITest Agent `v1.2.5`，
 会读取设备状态和 Ability，执行截图、按键、滑动、多指轨迹、UI 树、XPath 和 Selector
-操作；测试设备需要安装 `com.chinadaily.har`，并包含 `EntryAbility`。`v1.2.5` 当前
-仅完成包内字节/哈希与主机侧测试，尚未完成真机验证，不继承 `v1.2.3` 的验证状态。
+操作；测试设备需要安装 `com.chinadaily.har`，并包含 `EntryAbility`。请预先解锁，
+停在允许截图且屏幕中央无操作按钮的测试页。测试在当前页面执行手势，最后才按 Home，
+因为多窗口设备按 Home 后可能切换到其他应用。缺少 `testhelper` 时跳过时间和时区查询。
 
 PowerShell：
 
@@ -83,11 +84,16 @@ HM_DRIVER_SMOKE=1 HM_DRIVER_DEVICE=<设备序列号> \
 
 真机测试会改变屏幕和前台界面。测试代码不会输出或持久化设备序列号。
 
-## 1.2.0 验证边界
+## 真机验证范围
 
-主机侧验证包括单元测试、模拟 HDC/RPC、文档测试、feature 组合、Clippy、格式检查、
-Cargo 打包清单和五个 Agent 的字节/哈希核验。本轮新增能力均未完成真机验证；
-`v1.2.5` 仍为 `official_reference_only`，其连接、部署、forward、RPC 与 UI 操作必须
-留待设备验证。
+2026-12-13，Windows 主机连接 ARM64 平板（API 26、UITest `7.0.0.1`），实测通过：
 
-完整验证记录见 [Hypium 对齐记录](hypium-alignment.md#验证记录)。
+- 从旧 Agent 更新为 `v1.2.5`，设备端 SHA-256 与 catalog 一致；重复连接、
+  `localabstract:uitest_socket` 转发、RPC 和关闭会话后回收本次转发。
+- 屏幕状态、锁屏、尺寸、密度、旋转、系统时间和时区读取，应用及文件存在与缺失、
+  Ability 查询，两种截图方式，按键、滑动、多指及指关节调用，UI 树、XPath 和 Selector。
+- 四个设备示例均已运行；异步、阻塞示例分别切换应用市场的「游戏」「应用」页签，
+  树快照保存后重新加载，手势示例生成 JPEG。离线示例单独通过。
+
+当前仓库将该 Agent 标为 `locally_verified`。已发布的 1.2.0 包仍使用原标记和查询逻辑。
+未覆盖项见 [Hypium 对齐记录](hypium-alignment.md#验证记录)。

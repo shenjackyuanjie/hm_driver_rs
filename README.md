@@ -22,7 +22,7 @@
 - `DeviceLogger` 在 `start_log()` 后应调用 `stop_log()` 完成拉取和清理；`close()` 也会
   停止日志任务，仅释放最后一个句柄不能替代完整清理。
 - 托管网络接口与显式场景 API 不建议混用；存在性查询依赖设备端 `bm` / `ls` 输出。
-- ARM64 Agent `v1.2.5` 为 `official_reference_only`，本轮新增能力尚未真机验证。
+- ARM64 Agent `v1.2.5` 已在 API 26、UITest `7.0.0.1` 的真机上通过[冒烟测试](docs/testing.md#真机验证范围)。
 
 具体示例见 [功能与用法](docs/capabilities.md) 和 [接入与会话指南](docs/usage.md)。
 

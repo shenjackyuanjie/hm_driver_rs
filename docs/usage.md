@@ -234,15 +234,12 @@ session generation。
 - `InputTextMode`、`input_text_at_with_mode()` 和 `input_text_on_current_cursor()`
   在指定模式或焦点输入时要求 API Level 20 及以上；`Element::input_text_with_mode()`
   具有相同限制。
-- `has_app()` 复用 `bm dump -n` 的查询执行路径并保留退出码、stdout 与 stderr：
-  合法 JSON 返回 `true`，明确不存在/未安装返回 `false`，`Error: device offline`、
-  `failed to ...`、`Permission denied` / `Access denied` 等明确 HDC 错误返回
-  `HdcCommand`（包括退出码为 0 但回显错误文本的情况），无法识别的成功输出返回
-  `Protocol`。`has_file()` 使用 `ls -d -- <path>` 探测，只按 stderr 诊断行判定
-  缺失：独立中文原因行或以不存在原因后缀结尾的诊断行返回 `false`，判定只看诊断原因，
-  回显路径中的同名单词不会遮盖真实后缀；stdout 内容不参与判断；退出码为 0 但 stderr
-  是设备离线、连接失败或权限拒绝时返回 `HdcCommand`，不会当作路径存在。两者都可能受
-  设备版本、语言和工具实现影响。
+- `has_app()` 优先解析 `bm dump -n` 的合法 JSON；明确未安装时返回 `false`。API 26
+  对缺失包可能只报告参数错误，此时再用 `bm dump -a` 的非空包列表按完整包名复核。
+  列表不合法时保留原错误，不把模糊失败当成缺失。
+- `has_file()` 通过 `ls -d -- <path>` 探测。常规诊断读取 stderr；若 HDC 合并输出流，
+  仅将与本次路径完全匹配的 `ls: <路径>: <缺失原因>` 视为缺失。设备离线和权限拒绝
+  返回 `HdcCommand`。两种查询都可能受设备版本、语言和工具实现影响。
 - `start_network_simulation_by_id()`、`start_network_simulation()` 和
   `stop_network_simulation()` 维护本地托管状态；启动命令发出后若调用被取消、
   超时或输出无法识别，状态保持“待确认”，后续 `stop_network_simulation()` 或新的
@@ -252,8 +249,7 @@ session generation。
   （带退出码）时会立即尝试删除刚创建的配置，同样落在“已停止、待删除”阶段，重试只需
   删除；退出码未知（信号终止等）保留“待确认”。托管会话期间应统一使用托管接口，不
   建议与 `start_network_scenario()` 等显式场景 API 混用。
-- ARM64 Agent `v1.2.5` 当前为 `official_reference_only`；本轮新增能力均未完成真机
-  验证，接入时应保留设备输出和清理失败的处理路径。
+- ARM64 Agent `v1.2.5` 的[真机验证范围](testing.md#真机验证范围)仅覆盖已测试的设备与操作。
 
 ## 原始 Hypium API
 

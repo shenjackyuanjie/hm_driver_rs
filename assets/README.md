@@ -10,7 +10,7 @@
 `26.0.0.500` 逐字节一致；ARM64 新分支 Agent 由 `v1.2.3` 更新为 `v1.2.5`，大小为
 592053，SHA-256 为
 `c721402548a90fd7e77b36ffec6127068e3a5ec887bafd7e91bed34c3bc1d2f6`。
-`v1.2.5` 尚未真机验证，compatibility 保持 `official_reference_only`。
+`v1.2.5` 已在 ARM64 真机通过[冒烟测试](../docs/testing.md#真机验证范围)，compatibility 为 `locally_verified`。
 
 用于复核的包摘要：
 

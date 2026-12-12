@@ -31,7 +31,7 @@
 | 功能 | Rust 接口与行为 |
 | --- | --- |
 | 设备发现与连接 | `discover_devices()`、`HmDriverBuilder::connect()`；选择设备、探测架构/UITest、推送 Agent、HDC forward、创建 RPC Driver |
-| Agent 资源 | 前四个 Agent 与 `.500` 官方包一致；ARM64 新分支更新为 `v1.2.5`，大小和 SHA-256 与 `.105` 官方包一致；`v1.2.5` 为 `official_reference_only`，按架构/版本选择，支持内嵌资源与外部目录 |
+| Agent 资源 | 前四个 Agent 与 `.500` 官方包一致；ARM64 新分支更新为 `v1.2.5`，大小和 SHA-256 与 `.105` 官方包一致；`v1.2.5` 为 `locally_verified`，按架构/版本选择，支持内嵌资源与外部目录 |
 | 会话恢复与清理 | `recover()`、`close()`、远端引用清理；Element/Window 按代际重新定位 |
 | 设备与屏幕信息 | `device_info()`、`display_size()`、`display_size_for()`、`display_density()`、`display_rotation()`、`wlan_ip()`；指定显示尺寸要求 API >= 18，显示密度要求 API >= 9 |
 | 电源与解锁 | `screen_on()`、`screen_off()`、`toggle_screen_power()`、`screen_state()`、`unlock()`、`set_sleep_time()`、`restore_sleep_time()`、`suspend_display()`、`is_display_locked()` |
@@ -130,12 +130,11 @@
 - 已有自动验证：单元测试、模拟 HDC/RPC、文档测试、feature 组合编译、Clippy、
   格式检查、Cargo 打包清单和五个 Agent 的字节/哈希核验。第二轮复审的 unix 进程组
   清理测试在 WSL Ubuntu 22.04 上以真实子进程执行，同一环境还运行了全量单元测试。
-- 历史真机记录：ARM64、Agent `v1.2.3` 分支；具体设备操作见 `tests/smoke.rs`。
-  当前 `v1.2.5` 尚未真机验证，不继承 `v1.2.3` 的验证状态。
-- 待补真机验证：`v1.2.5` 的连接、部署、`localabstract` forward、RPC 与 UI 操作；
-  本轮新增的输入模式、显示/电源、应用参数与存在性查询、托管网络和 DeviceLogger；
-  剪贴板、深浅色、系统时间/时区、字体及不同系统工具版本的输出和参数单位；其余
-  Agent 分支的真机覆盖。
+- 2026-12-13：ARM64、API 26、UITest `7.0.0.1`，Agent `v1.2.5` 已独立完成部署、
+  `localabstract` forward、RPC、UI 操作、显示与电源状态读取、应用和文件存在性查询、
+  时间与时区读取。详见[真机验证范围](testing.md#真机验证范围)。旧版 `v1.2.3` 的验证记录不作替代。
+- 待补真机验证：其他 Agent 分支、文本输入模式、多屏与显示/电源设置、应用启动与安装参数、
+  托管网络、DeviceLogger、剪贴板、深浅色、时间与时区写入、字体及其他系统工具版本。
 
 本轮将来源基线更新至 `26.0.1.105`，并替换 ARM64 新分支 Agent。自定义光标图片导出、
 完整多屏、图像识别/OCR、Hooks/DFX 暂缓；后续逐项补齐后同步更新此清单。

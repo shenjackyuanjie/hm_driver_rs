@@ -19,7 +19,7 @@ See the [Hypium alignment record](docs/hypium-alignment.md) for implemented and 
 - `InputTextMode` and current-focus input require API Level 20 or later; key long presses and double clicks use the device-side `uinput`.
 - After `DeviceLogger` calls `start_log()`, call `stop_log()` to complete log retrieval and cleanup. `close()` also stops the logging task, but releasing only the last handle is not a substitute for complete cleanup.
 - Managed network interfaces and explicit scenario APIs should not be mixed; existence queries rely on device-side `bm` / `ls` output.
-- ARM64 Agent `v1.2.5` is marked `official_reference_only`; capabilities added in this release have not yet been verified on a physical device.
+- ARM64 Agent `v1.2.5` passed the [device smoke test](docs/testing.md#真机验证范围) on API level 26 with UITest `7.0.0.1`.
 
 For concrete examples, see [Capabilities and Usage](docs/capabilities.md) and the [Integration and Session Guide](docs/usage.md).
 
