@@ -317,6 +317,16 @@ mod tests {
     }
 
     #[test]
+    fn only_arm64_v125_is_locally_verified() {
+        for profile in AgentCatalog::load().unwrap().agents {
+            assert_eq!(
+                profile.compatibility == CompatibilityStatus::LocallyVerified,
+                profile.architecture == "arm64" && profile.version == "1.2.5"
+            );
+        }
+    }
+
+    #[test]
     fn x86_64_has_priority_and_invalid_versions_fail() {
         let resolver = AgentResolver::new().unwrap();
         assert_eq!(

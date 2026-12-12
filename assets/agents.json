@@ -55,7 +55,7 @@
       "version": "1.2.5",
       "transport": { "kind": "local_abstract", "socket_name": "uitest_socket" },
       "condition": "已识别的非 x86_64 架构，且 UITest > 6.0.2.1",
-      "compatibility": "official_reference_only"
+      "compatibility": "locally_verified"
     }
   ]
 }
